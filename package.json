@@ -1,0 +1,66 @@
+{
+  "name": "magpie-page-key-usage",
+  "version": "0.1.0",
+  "description": "Magpie 插件：按 Caller Key 分析 Token 用量与可配置估算花费。A Magpie page plugin: usage and configurable estimated cost by caller key, served by its own zero-dependency local service.",
+  "type": "module",
+  "main": "./index.mjs",
+  "files": [
+    "index.mjs",
+    "serve.mjs",
+    "lib",
+    "page",
+    "ui",
+    "README.md"
+  ],
+  "scripts": {
+    "start": "node serve.mjs",
+    "test": "bun test"
+  },
+  "engines": {
+    "magpie": ">=0.1.1340"
+  },
+  "keywords": [
+    "magpie",
+    "magpie-page",
+    "magpie-plugin",
+    "usage",
+    "caller-key",
+    "tokens",
+    "cost"
+  ],
+  "license": "MIT",
+  "dependencies": {},
+  "magpie": {
+    "name": "Key 用量分析 / Key Usage",
+    "summary": {
+      "en": "Token usage and configurable estimated cost by Magpie caller key, with an incremental local index over usage.jsonl and caller-keys.json.",
+      "zh": "按 Magpie Caller Key 分析 Token 用量与可配置估算花费，本地增量索引 usage.jsonl 与 caller-keys.json。"
+    },
+    "page": {
+      "title": "Key Usage",
+      "titles": {
+        "en": "Key Usage",
+        "zh": "Key 用量分析"
+      },
+      "file": "page/index.html",
+      "service": {
+        "port": 3496,
+        "option": "port"
+      },
+      "icon": "page/icon.svg"
+    },
+    "permissions": [],
+    "options": {
+      "port": 3496,
+      "currency": "cny",
+      "usdCny": 7.3,
+      "includeAnonymous": false,
+      "pricing": {
+        "source": "magpie-catalog",
+        "zeroCostProviders": [],
+        "providerMultipliers": {},
+        "customRates": {}
+      }
+    }
+  }
+}
