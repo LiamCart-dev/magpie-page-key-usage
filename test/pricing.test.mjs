@@ -139,6 +139,32 @@ test("models.json loads dynamically, prices normalized names and prefers first-p
   expect(catalog.fx()).toEqual({ rate: 6.688, source: "magpie-fxrate" });
 });
 
+test("dynamic catalog prefix fallback unwraps the rate object for derived model names", async () => {
+  const root = await cacheDir({
+    "models.json": {
+      google: { models: { "gemini-4-argon": { cost: rate(1.25, 10) } } },
+    },
+  });
+  const catalog = loaderFor(root);
+  const model = "gemini-4-argon-high";
+  const expected = rate(1.25, 10);
+
+  const loaderRate = catalog.rate(model);
+  expect(loaderRate).toEqual(expected);
+  expect(Number.isFinite(loaderRate.inputPer1M)).toBe(true);
+
+  const snapshotRate = catalog.snapshot().rate(model);
+  expect(snapshotRate).toEqual(expected);
+  expect(Number.isFinite(snapshotRate.inputPer1M)).toBe(true);
+
+  const pricer = createPricer(options(), catalog);
+  const result = pricer.price(row({ provider: "google", model, input: 1e6 }));
+  expect(Number.isFinite(result.cost)).toBe(true);
+  expect(result.cost).toBeGreaterThan(0);
+  expect(result.cost).toBeCloseTo(1.25, 10);
+  expect(result.unpricedCalls).toBe(0);
+});
+
 test("models/*.json and labs.json fill rates missing from models.json", async () => {
   const root = await cacheDir({
     "models/relay-only.json": {
