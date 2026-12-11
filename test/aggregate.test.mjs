@@ -5,7 +5,8 @@ import path from "node:path";
 import { UsageIndex } from "../lib/indexer.mjs";
 import { aggregateUsage, parseRange } from "../lib/aggregate.mjs";
 import { normalizeOptions } from "../lib/config.mjs";
-import { catalogRate } from "../lib/catalog-rates.mjs";
+import { catalogRate, createCatalogLoader } from "../lib/catalog-rates.mjs";
+import { startServer } from "../lib/server.mjs";
 import { histBin, quantileFromHist } from "../lib/diagnostics.mjs";
 
 function record(overrides = {}) {
@@ -23,7 +24,7 @@ function record(overrides = {}) {
   };
 }
 
-async function runQuery(records, optionPatch = {}, { from = "2025-01-01", to = "2025-01-31", callerKeys = new Map() } = {}) {
+async function runQuery(records, optionPatch = {}, { from = "2025-01-01", to = "2025-01-31", callerKeys = new Map(), catalog } = {}) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "key-usage-aggregate-"));
   const configDir = path.join(root, "config");
   const cacheDir = path.join(root, "cache");
@@ -42,8 +43,26 @@ async function runQuery(records, optionPatch = {}, { from = "2025-01-01", to = "
     range,
     options,
     callerKeys,
+    catalog: catalog || isolatedCatalog(root),
   });
   return { result, index, range, options };
+}
+
+function isolatedCatalog(root) {
+  return createCatalogLoader({
+    magpieCacheDir: path.join(root, "magpie-cache"),
+    opencodeCacheDir: path.join(root, "opencode-cache"),
+  });
+}
+
+async function magpieCache({ models, fx } = {}) {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "key-usage-magpie-"));
+  if (models !== undefined) await fs.writeFile(path.join(root, "models.json"), JSON.stringify(models));
+  if (fx !== undefined) await fs.writeFile(path.join(root, "fxrate.json"), JSON.stringify(fx));
+  return createCatalogLoader({
+    magpieCacheDir: root,
+    opencodeCacheDir: path.join(root, "opencode-cache"),
+  });
 }
 
 function item(result, id) {
@@ -266,4 +285,72 @@ test("all six diagnostics trigger on a pathological range", async () => {
     expect(item(result, id).triggered).toBe(true);
   }
   expect(item(result, "high_context").p90).toBeGreaterThan(0);
+});
+
+test("usdCny 0 follows fxrate.json, falls back to 7.3 and yields to an explicit positive value", async () => {
+  const models = {
+    deepseek: { models: { "fx-model": { cost: { input: 1, output: 0, cache_read: 0, cache_write: 0 } } } },
+  };
+  const records = [record({ callerKeyId: "k1", callerKeyName: "Key A", provider: "deepseek", model: "fx-model", in: 1000000 })];
+
+  const withFx = await magpieCache({ models, fx: { rate: 6.688, at: "2026-12-11T12:04:15.012895+08:00" } });
+  const automatic = await runQuery(records, { currency: "cny" }, { catalog: withFx });
+  expect(automatic.options.usdCny).toBe(0);
+  expect(automatic.result.kpis.cost).toBeCloseTo(6.688, 10);
+  expect(automatic.result.kpis.unpricedCalls).toBe(0);
+
+  const withoutFx = await magpieCache({ models });
+  const fallback = await runQuery(records, { currency: "cny" }, { catalog: withoutFx });
+  expect(fallback.result.kpis.cost).toBeCloseTo(7.3, 10);
+
+  const explicit = await runQuery(records, { currency: "cny", usdCny: 7.5 }, { catalog: withFx });
+  expect(explicit.result.kpis.cost).toBeCloseTo(7.5, 10);
+});
+
+test("GET /api/usage prices Magpie catalog models and reports zero unpriced calls", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "key-usage-api-"));
+  const configDir = path.join(root, "config");
+  await fs.mkdir(configDir, { recursive: true });
+  const usageRecord = record({
+    callerKeyId: "k1",
+    callerKeyName: "Key A",
+    provider: "deepseek",
+    model: "deepseek-v4.1-flash",
+    in: 1000000,
+  });
+  await fs.writeFile(path.join(configDir, "usage.jsonl"), `${JSON.stringify(usageRecord)}\n`);
+
+  const catalog = await magpieCache({
+    models: {
+      deepseek: {
+        models: {
+          "deepseek-v4.1-flash": { cost: { input: 0.15, output: 0.6, cache_read: 0.003 } },
+        },
+      },
+    },
+    fx: { rate: 6.688 },
+  });
+  const service = await startServer({
+    port: 0,
+    input: { directory: configDir },
+    cacheDir: path.join(root, "plugin-cache"),
+    catalog,
+  });
+
+  try {
+    const response = await fetch(
+      `http://127.0.0.1:${service.port}/api/usage?from=2025-01-01&to=2025-01-02&tz=UTC`,
+      { headers: { "X-Magpie-Plugin-Token": service.token } },
+    );
+    expect(response.status).toBe(200);
+    const body = await response.json();
+    expect(body.kpis.cost).toBeCloseTo(0.15 * 6.688, 10);
+    expect(body.kpis.unpricedCalls).toBe(0);
+    expect(body.keys[0].cost).toBeCloseTo(0.15 * 6.688, 10);
+    expect(body.keys[0].unpricedCalls).toBe(0);
+    expect(body.models[0].model).toBe("deepseek-v4.1-flash");
+    expect(body.models[0].cost).toBeCloseTo(0.15 * 6.688, 10);
+  } finally {
+    await service.close();
+  }
 });

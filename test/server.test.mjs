@@ -225,7 +225,7 @@ test("options can be read, validated and persisted through the API", async () =>
   expect(defaults.status).toBe(200);
   const defaultOptions = JSON.parse(defaults.text);
   expect(defaultOptions.currency).toBe("cny");
-  expect(defaultOptions.usdCny).toBe(7.3);
+  expect(defaultOptions.usdCny).toBe(0);
   expect(defaultOptions.includeAnonymous).toBe(false);
   expect(defaultOptions.pricing.source).toBe("magpie-catalog");
 

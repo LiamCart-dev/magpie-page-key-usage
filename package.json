@@ -53,7 +53,7 @@
     "options": {
       "port": 3496,
       "currency": "cny",
-      "usdCny": 7.3,
+      "usdCny": 0,
       "includeAnonymous": false,
       "pricing": {
         "source": "magpie-catalog",
