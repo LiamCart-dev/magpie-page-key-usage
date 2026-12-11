@@ -2,14 +2,16 @@
 
 Magpie 标准插件「Key 用量分析 / Key Usage」。插件由 Magpie Bun plugin-host 托管运行，在宿主机本地只读消费 Magpie 配置目录下的 `usage.jsonl` 与 `caller-keys.json`，维护增量索引缓存，并通过仅绑定 `127.0.0.1` 的本地 HTTP 服务提供按 Caller Key 的 Token 用量、可配置估算花费与规则诊断结果。
 
-前端页面位于 `page/` 与 `ui/`，由后续子卡实现；本包只在 `package.json` 的 `files` 中预留这两个目录。
+前端页面由 `page/` 的沙盒启动页与 `ui/` 的看板组成，由本地服务在同一个端口提供，不引入任何外部 CDN 或前端构建依赖。
 
 ## 运行
 
 ```sh
-bun run start        # 手动启动，默认 127.0.0.1:3496
-bun test             # 单元测试与安全测试
-npm pack --dry-run   # 校验打包内容
+bun run start                    # 手动启动，默认 127.0.0.1:3496
+bun test                         # 单元、构建与 E2E 测试
+bun test test/ui-state.test.mjs  # 纯函数单测
+bun test test/e2e.test.mjs       # 真实浏览器 E2E（需要本机 Chrome）
+npm pack --dry-run               # 校验打包内容
 ```
 
 Magpie 宿主加载 `index.mjs` 并调用 `server(input, options)`，服务监听成功后该调用返回 `{ ok: true, port }`。模块导入本身无副作用，不监听端口、不写文件。
@@ -164,6 +166,27 @@ Token 定义：
 - 无 `callerKeyId` 且无 `callerKeyName` 的记录归为匿名；`includeAnonymous = false` 时剔除，`true` 时归入 `(无 Key)`。
 - 早期 Magpie 记录缺失 `cache_write_1h`、`cache_unknown`、`session`、`callerKeyName` 时按 `0` / `false` / 空串兜底，解析不抛异常。
 
+## 前端页面
+
+`package.json` 声明 `magpie.page.file = page/index.html` 与 `magpie.page.service`：
+
+1. `page/index.html` 加载 Magpie 注入的 `_magpie/bridge.js` 与 `page/boot.js`。
+2. `page/boot.js` 读取 `magpie.ready`、`magpie.options.get()` 与 `magpie.service`，跟随主题与语言；`magpie.service` 非空时按该基址跳转，桌面直连时回退到 `http://localhost:<port>/`。服务 5 秒未响应时显示错误与「重试连接」。
+3. `lib/ui-server.mjs` 在前端端口提供 `ui/index.html`、`ui/app.mjs`、`ui/state.mjs`、`ui/styles.css`、`ui/bridge.js` 与 `page/icon.svg`，并把 `/health` 与 `/api/*` 转发给 `lib/server.mjs` 的本地服务。前端 HTML 注入每次启动生成的口令，页面请求通过 `X-Magpie-Plugin-Token` 携带。`lib/server.mjs` 的接口与安全实现未改动。
+4. 页面导航到服务基址后，`ui/bridge.js` 继续承接 `onTheme`、`onVisibility`、`options.get`、`options.set`。未设置 `magpie.service` 时，看板的 API 调用使用当前页面的相对路径，兼容 `_magpie/service/` 反代前缀。
+
+看板交互：
+
+- 5 项时间预设（今日、近7天、近30天、本月、全部有效日志）与 `from ~ to` 自定义区间互斥高亮，变更后刷新 `/api/usage`。
+- 4 个 KPI：活跃 Key 数、区间总 Token、估算总花费、加权命中率。
+- 6 维度排行条：总 Token、估算花费、未命中新输入、输出 Token、调用次数、缓存命中率；点击排行条或明细行切换 `selectedKey`，联动过滤明细表、热力矩阵与诊断卡，chip「×」或再次点击清除。
+- 11 列可排序明细表与合计行，列与 CSV 契约一致：`key`、`calls`、`input`、`output`、`cache_read`、`cache_write_5m`、`cache_write_1h`、`total_tokens`、`hit_rate`、`cost`、`errors`。估算花费列悬浮显示 Token 与未定价调用组成。
+- 热力矩阵：区间不超过 31 天按自然日分列，超过 31 天按 `YYYY-Www` 自然周聚合。
+- 计费抽屉：汇率、匿名请求显隐、零费通道、通道倍率 JSON、自定义费率 JSON；保存同时写入 `POST /api/options` 与 `magpie.options.set`，随后重算。
+- 状态矩阵：加载占位、空区间空态、服务错误态与对应唯一 CTA；Key 名与所有动态文本使用 DOM 文本节点渲染，不使用 `innerHTML`。
+
+已知数据边界：`/api/usage` 的 `keys[]` 未提供逐 Key 的推理请求占比与缺失 session 占比，因此选中 Key 时诊断卡展示 4 条可计算规则（缓存命中、上下文、错误率、单日尖峰）；未选中时展示服务端的 6 条全局规则。明细表与热力矩阵的单元格若需按供应商拆分费用，当前响应只提供总费用与 Token 分项。
+
 ## 目录
 
 ```
@@ -176,6 +199,8 @@ lib/pricing.mjs        计费引擎
 lib/aggregate.mjs      时间区间聚合、日序列与热力数据
 lib/diagnostics.mjs    对数直方图与 6 条规则
 lib/server.mjs         本地安全 HTTP/CSV 服务
-test/                  bun test 测试
-page/ ui/              子卡 #3 的前端页面（预留）
+lib/ui-server.mjs      前端静态资源与同端口 API 转发
+page/                  沙盒启动页、引导脚本与图标
+ui/                    看板 HTML、样式、纯函数与页面逻辑
+test/                  bun test 单元、构建与 E2E 测试
 ```

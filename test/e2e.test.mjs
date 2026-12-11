@@ -1,0 +1,668 @@
+import { test, expect, beforeAll, afterAll } from "bun:test";
+import { spawn } from "node:child_process";
+import { existsSync, readdirSync } from "node:fs";
+import fs from "node:fs/promises";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { startUiServer } from "../lib/ui-server.mjs";
+
+const REPO = fileURLToPath(new URL("../", import.meta.url));
+const PAGE_DIR = path.join(REPO, "page");
+const TOKEN_PREFIX = ["e2e", "page", "token", "0123456789"].join("-");
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+function pad2(value) {
+  return String(value).padStart(2, "0");
+}
+
+function localDay(ms = Date.now()) {
+  const date = new Date(ms);
+  return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}`;
+}
+
+function addDays(ymd, days) {
+  const [year, month, day] = ymd.split("-").map(Number);
+  const date = new Date(Date.UTC(year, month - 1, day) + days * DAY_MS);
+  return `${date.getUTCFullYear()}-${pad2(date.getUTCMonth() + 1)}-${pad2(date.getUTCDate())}`;
+}
+
+function findChrome() {
+  const candidates = [process.env.CHROME_PATH];
+  candidates.push("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome");
+  candidates.push("/usr/bin/google-chrome");
+  candidates.push("/usr/bin/chromium");
+  const cache = path.join(os.homedir(), "Library", "Caches", "ms-playwright");
+  try {
+    for (const entry of readdirSync(cache)) {
+      if (entry.startsWith("chromium_headless_shell-")) {
+        candidates.push(path.join(cache, entry, "chrome-headless-shell-mac-arm64", "chrome-headless-shell"));
+        candidates.push(path.join(cache, entry, "chrome-headless-shell-mac-x64", "chrome-headless-shell"));
+      }
+    }
+  } catch {
+    // no playwright cache
+  }
+  return candidates.find((candidate) => candidate && existsSync(candidate)) || "";
+}
+
+const CHROME = findChrome();
+
+function sampleRecords() {
+  const today = localDay();
+  const keys = [
+    { id: "k1", name: "Alpha", provider: "anthropic", status: 200, weight: 1 },
+    { id: "k2", name: "Beta", provider: "freechan", status: 200, weight: 1.4 },
+    { id: "k3", name: '<img src=x onerror="window.__xss=1">', provider: "anthropic", status: 200, weight: 0.7 },
+    { id: "k4", name: "LongKeyNameOverTwentyFourCharactersXYZ", provider: "anthropic", status: 500, weight: 0.5 },
+  ];
+  const offsets = [0, -3, -6, -9];
+  const records = [];
+  for (const offset of offsets) {
+    for (const key of keys) {
+      if (offset === -3 && key.id !== "k1") continue;
+      const calls = offset === 0 ? 2 : 1;
+      const base = 6000 * key.weight;
+      records.push({
+        t: `${addDays(today, offset)}T12:0${Number(key.id.slice(1))}:00Z`,
+        provider: key.provider,
+        model: "claude-sonnet-4-5",
+        in: Math.round(base * calls),
+        out: Math.round(base * 0.2 * calls),
+        cache_read: Math.round(base * 1.6 * calls),
+        cache_write: Math.round(base * 0.5 * calls),
+        cache_write_1h: Math.round(base * 0.2 * calls),
+        status: key.status,
+        callerKeyId: key.id,
+        callerKeyName: key.name,
+        session: `s-${key.id}`,
+        effort: "low",
+      });
+    }
+  }
+  return { today, keys, records };
+}
+
+async function startFixture() {
+  const { today, keys, records } = sampleRecords();
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "key-usage-e2e-"));
+  const configDir = path.join(root, "config");
+  const cacheDir = path.join(root, "cache");
+  const downloadDir = path.join(root, "downloads");
+  await fs.mkdir(configDir, { recursive: true });
+  await fs.mkdir(downloadDir, { recursive: true });
+  await fs.writeFile(path.join(configDir, "usage.jsonl"), records.map((record) => `${JSON.stringify(record)}\n`).join(""));
+  await fs.writeFile(path.join(configDir, "caller-keys.json"), JSON.stringify(keys.map(({ id, name }) => ({ id, name }))));
+  const service = await startUiServer({ port: 0, input: { directory: configDir }, cacheDir });
+  return { root, configDir, cacheDir, downloadDir, service, today, keys };
+}
+
+function bridgeScript(service, port) {
+  const serviceValue = service === "web" ? "_magpie/service/" : "";
+  return `(() => {
+  const theme = { dark: false, lang: "zh", tokens: {}, wall: false };
+  window.magpie = {
+    theme,
+    context: {},
+    service: ${JSON.stringify(serviceValue)},
+    visible: true,
+    onTheme() {},
+    onVisibility() {},
+    options: {
+      get: async () => ({ port: ${port} }),
+      set: async (value) => { window.__savedOptions = value; return value; },
+    },
+    ready: Promise.resolve(theme),
+  };
+})();`;
+}
+
+const CONTENT_TYPES = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".mjs": "text/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".svg": "image/svg+xml",
+};
+
+function send(res, status, body, headers = {}) {
+  res.writeHead(status, headers);
+  res.end(body);
+}
+
+async function startFakeMagpie({ servicePort, mode }) {
+  const state = { failApi: false };
+  const root = `/_magpie/plugin/${TOKEN_PREFIX}`;
+  const serviceRoot = `${root}/_magpie/service`;
+  const server = http.createServer(async (req, res) => {
+    const url = new URL(req.url || "/", `http://${req.headers.host}`);
+    const hostPort = server.address().port;
+
+    if (url.pathname === "/favicon.ico") {
+      send(res, 204, "");
+      return;
+    }
+
+    if (url.pathname === `${root}/_magpie/bridge.js`) {
+      send(res, 200, bridgeScript(mode, servicePort), {
+        "Content-Type": "text/javascript; charset=utf-8",
+        "Cache-Control": "no-cache",
+      });
+      return;
+    }
+
+    if (url.pathname === `${root}/index.html` || url.pathname === `${root}/boot.js` || url.pathname === `${root}/icon.svg`) {
+      const name = url.pathname.slice(root.length + 1);
+      const body = await fs.readFile(path.join(PAGE_DIR, name));
+      const pageRoot = `http://127.0.0.1:${hostPort}${root}/`;
+      const csp = [
+        "sandbox allow-scripts",
+        "default-src 'none'",
+        `script-src ${pageRoot}`,
+        `style-src ${pageRoot} 'unsafe-inline'`,
+        `img-src ${pageRoot} data:`,
+        "connect-src 'none'",
+        "base-uri 'none'",
+        "form-action 'none'",
+      ].join("; ");
+      send(res, 200, body, {
+        "Content-Type": CONTENT_TYPES[path.extname(name)] || "application/octet-stream",
+        "Content-Security-Policy": csp,
+        "Cache-Control": "no-cache",
+        "X-Content-Type-Options": "nosniff",
+      });
+      return;
+    }
+
+    if (mode === "web" && url.pathname.startsWith(`${serviceRoot}/`)) {
+      const rest = url.pathname.slice(serviceRoot.length) || "/";
+      if (state.failApi && rest.startsWith("/api/") && req.method !== "OPTIONS") {
+        const body = JSON.stringify({ error: "simulated outage" });
+        send(res, 502, body, {
+          "Content-Type": "application/json; charset=utf-8",
+          "Access-Control-Allow-Origin": "*",
+          "Cache-Control": "no-store",
+        });
+        return;
+      }
+      const upstream = http.request(
+        {
+          hostname: "127.0.0.1",
+          port: servicePort,
+          path: `${rest}${url.search}`,
+          method: req.method,
+          headers: { ...req.headers, host: `127.0.0.1:${servicePort}` },
+        },
+        (upstreamRes) => {
+          const headers = { ...upstreamRes.headers };
+          delete headers["set-cookie"];
+          const ownRoot = `http://127.0.0.1:${hostPort}${serviceRoot}/`;
+          const policies = [].concat(upstreamRes.headers["content-security-policy"] || []);
+          if (policies.length) {
+            headers["content-security-policy"] = policies.map((policy) => policy.replaceAll("'self'", ownRoot));
+          }
+          const sandbox = "sandbox allow-scripts; frame-ancestors 'self'";
+          headers["content-security-policy"] = [].concat(headers["content-security-policy"] || [], sandbox);
+          headers["referrer-policy"] = "no-referrer";
+          res.writeHead(upstreamRes.statusCode, headers);
+          upstreamRes.pipe(res);
+        },
+      );
+      upstream.on("error", () => {
+        if (res.headersSent) res.destroy();
+        else send(res, 502, JSON.stringify({ error: "upstream unavailable" }), { "Content-Type": "application/json" });
+      });
+      req.pipe(upstream);
+      return;
+    }
+
+    send(res, 404, "not found");
+  });
+
+  await new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", resolve);
+  });
+  return {
+    state,
+    port: server.address().port,
+    pageUrl: `http://127.0.0.1:${server.address().port}${root}/index.html`,
+    servicePath: `${serviceRoot}/`,
+    close: () =>
+      new Promise((resolve) => {
+        server.close(() => resolve());
+        server.closeIdleConnections?.();
+      }),
+  };
+}
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+class CdpPage {
+  constructor(browser, sessionId) {
+    this.browser = browser;
+    this.sessionId = sessionId;
+  }
+
+  send(method, params = {}) {
+    return this.browser.send(method, params, this.sessionId);
+  }
+
+  async enable() {
+    await this.send("Page.enable");
+    await this.send("Runtime.enable");
+    await this.send("Network.enable");
+  }
+
+  async viewport(width, height) {
+    await this.send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: false });
+  }
+
+  async evaluate(expression) {
+    const result = await this.send("Runtime.evaluate", {
+      expression,
+      awaitPromise: true,
+      returnByValue: true,
+      userGesture: true,
+    });
+    if (result.exceptionDetails) {
+      throw new Error(result.exceptionDetails.exception?.description || result.exceptionDetails.text);
+    }
+    return result.result.value;
+  }
+
+  async waitFor(expression, { timeout = 15000, interval = 80, label = expression } = {}) {
+    const started = Date.now();
+    let lastError = null;
+    while (Date.now() - started < timeout) {
+      try {
+        const value = await this.evaluate(expression);
+        if (value) return value;
+      } catch (error) {
+        lastError = error;
+      }
+      await sleep(interval);
+    }
+    throw new Error(`timed out waiting for ${label}${lastError ? ` (${lastError.message})` : ""}`);
+  }
+
+  async goto(url) {
+    await this.send("Page.navigate", { url });
+    await this.waitFor("document.readyState === 'complete'", { timeout: 20000, label: `load ${url}` });
+  }
+
+  async click(selector) {
+    const clicked = await this.evaluate(
+      `(() => { const element = document.querySelector(${JSON.stringify(selector)}); if (!element) return false; element.click(); return true; })()`,
+    );
+    if (!clicked) throw new Error(`no element for ${selector}`);
+  }
+
+  async close() {
+    await this.browser.send("Target.closeTarget", { targetId: this.targetId });
+  }
+}
+
+class CdpBrowser {
+  constructor(child, socket) {
+    this.child = child;
+    this.socket = socket;
+    this.nextId = 0;
+    this.pending = new Map();
+    this.listeners = new Set();
+    socket.addEventListener("message", (event) => {
+      const message = JSON.parse(event.data);
+      if (message.id && this.pending.has(message.id)) {
+        const entry = this.pending.get(message.id);
+        this.pending.delete(message.id);
+        if (message.error) entry.reject(new Error(message.error.message || JSON.stringify(message.error)));
+        else entry.resolve(message.result);
+        return;
+      }
+      if (message.method) {
+        for (const listener of this.listeners) listener(message.method, message.params || {}, message.sessionId);
+      }
+    });
+  }
+
+  static async launch() {
+    const userDataDir = await fs.mkdtemp(path.join(os.tmpdir(), "key-usage-chrome-"));
+    const headlessShell = /headless-shell/.test(CHROME);
+    const args = [
+      ...(headlessShell ? ["--headless"] : ["--headless=new"]),
+      "--remote-debugging-port=0",
+      `--user-data-dir=${userDataDir}`,
+      "--no-first-run",
+      "--no-default-browser-check",
+      "--disable-gpu",
+      "--disable-dev-shm-usage",
+      "--hide-scrollbars",
+      "--window-size=1440,900",
+      "about:blank",
+    ];
+    const child = spawn(CHROME, args, { stdio: ["ignore", "ignore", "pipe"] });
+    const wsUrl = await new Promise((resolve, reject) => {
+      let buffer = "";
+      const timer = setTimeout(() => reject(new Error(`chrome did not expose DevTools: ${buffer}`)), 20000);
+      child.stderr.on("data", (chunk) => {
+        buffer += chunk.toString();
+        const match = buffer.match(/DevTools listening on (ws:\/\/\S+)/);
+        if (match) {
+          clearTimeout(timer);
+          resolve(match[1]);
+        }
+      });
+      child.once("exit", (code) => {
+        clearTimeout(timer);
+        reject(new Error(`chrome exited with ${code}: ${buffer}`));
+      });
+    });
+    const socket = new WebSocket(wsUrl);
+    await new Promise((resolve, reject) => {
+      socket.addEventListener("open", resolve, { once: true });
+      socket.addEventListener("error", () => reject(new Error("DevTools socket failed")), { once: true });
+    });
+    const browser = new CdpBrowser(child, socket);
+    browser.userDataDir = userDataDir;
+    return browser;
+  }
+
+  send(method, params = {}, sessionId) {
+    const id = ++this.nextId;
+    const payload = { id, method, params };
+    if (sessionId) payload.sessionId = sessionId;
+    this.socket.send(JSON.stringify(payload));
+    return new Promise((resolve, reject) => {
+      this.pending.set(id, { resolve, reject });
+    });
+  }
+
+  onEvent(listener) {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+
+  async newPage() {
+    const { targetId } = await this.send("Target.createTarget", { url: "about:blank" });
+    const { sessionId } = await this.send("Target.attachToTarget", { targetId, flatten: true });
+    const page = new CdpPage(this, sessionId);
+    page.targetId = targetId;
+    await page.enable();
+    return page;
+  }
+
+  async setDownloads(downloadPath) {
+    await this.send("Browser.setDownloadBehavior", { behavior: "allow", downloadPath, eventsEnabled: true });
+  }
+
+  async close() {
+    try {
+      await this.send("Browser.close");
+    } catch {
+      // the browser may already be gone
+    }
+    this.child.kill();
+    await fs.rm(this.userDataDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+let browser = null;
+
+beforeAll(async () => {
+  if (!CHROME) return;
+  browser = await CdpBrowser.launch();
+}, 60000);
+
+afterAll(async () => {
+  if (browser) await browser.close();
+});
+
+const e2eTest = CHROME ? test : test.skip;
+
+e2eTest("1440x900 desktop flow: render, filter, rank, select, pricing and CSV", async () => {
+  const fixture = await startFixture();
+  const host = await startFakeMagpie({ servicePort: fixture.service.port, mode: "desktop" });
+  const page = await browser.newPage();
+  const failures = [];
+  const off = browser.onEvent((method, params, sessionId) => {
+    if (sessionId !== page.sessionId) return;
+    if (method === "Network.responseReceived" && params.response.status >= 400) {
+      failures.push(`${params.response.status} ${params.response.url}`);
+    }
+    if (method === "Network.loadingFailed") failures.push(`failed ${params.errorText}`);
+  });
+  try {
+    await page.viewport(1440, 900);
+    await page.goto(host.pageUrl);
+    await page.waitFor("document.body?.dataset.state === 'ready'", { timeout: 20000, label: "desktop dashboard ready" });
+    expect(await page.evaluate("location.hostname")).toBe("localhost");
+
+    const snapshot = await page.evaluate(`(() => ({
+      title: document.title,
+      kpis: document.querySelectorAll("#kpi-grid .kpi").length,
+      bars: document.querySelectorAll(".bar-row").length,
+      headers: document.querySelectorAll("#detail-table thead th").length,
+      rows: document.querySelectorAll("#detail-body tr").length,
+      foot: document.querySelector("#detail-foot")?.textContent || "",
+      heatHeaders: document.querySelectorAll("#heat-table thead th").length,
+      heatRows: document.querySelectorAll("#heat-table tbody tr").length,
+      diagnostics: document.querySelectorAll(".diag-card").length,
+      keyTexts: [...document.querySelectorAll("#detail-body .key-name")].map((element) => element.textContent),
+      xss: window.__xss,
+      injectedImages: document.querySelectorAll('img[src="x"]').length,
+      scrollWidth: document.documentElement.scrollWidth,
+      innerWidth: window.innerWidth,
+    }))()`);
+    expect(snapshot.title).toBe("Key 用量分析");
+    expect(snapshot.kpis).toBe(4);
+    expect(snapshot.bars).toBe(4);
+    expect(snapshot.headers).toBe(11);
+    expect(snapshot.rows).toBe(4);
+    expect(snapshot.foot).toContain("合计（4 个 Key）");
+    expect(snapshot.heatHeaders).toBeGreaterThan(1);
+    expect(snapshot.heatRows).toBe(4);
+    expect(snapshot.diagnostics).toBe(6);
+    expect(snapshot.keyTexts).toContain('<img src=x onerror="window.__xss=1">');
+    expect(snapshot.xss).toBeUndefined();
+    expect(snapshot.injectedImages).toBe(0);
+    expect(snapshot.scrollWidth).toBeLessThanOrEqual(snapshot.innerWidth);
+
+    const targetDay = addDays(fixture.today, -3);
+    await page.evaluate(`(() => {
+      const from = document.querySelector("#date-from");
+      const to = document.querySelector("#date-to");
+      from.value = ${JSON.stringify(targetDay)};
+      to.value = ${JSON.stringify(targetDay)};
+      to.dispatchEvent(new Event("change", { bubbles: true }));
+    })()`);
+    await page.waitFor(`document.querySelector("#meta-line").textContent.includes(${JSON.stringify(targetDay)})`, {
+      label: "custom range response",
+    });
+    const filtered = await page.evaluate(`(() => ({
+      rows: document.querySelectorAll("#detail-body tr").length,
+      names: [...document.querySelectorAll("#detail-body .key-name")].map((element) => element.textContent),
+      presetActive: [...document.querySelectorAll("#range-presets button[aria-pressed='true']")].length,
+    }))()`);
+    expect(filtered.rows).toBe(1);
+    expect(filtered.names).toEqual(["Alpha"]);
+    expect(filtered.presetActive).toBe(0);
+
+    await page.click('#range-presets button[data-preset="all"]');
+    await page.waitFor("document.querySelector('#active-chips').textContent.includes('4 个活跃 Key')", { label: "all preset restored" });
+
+    for (const metric of ["totalTokens", "cost", "input", "output", "calls", "hitRate"]) {
+      await page.click(`#rank-metrics button[data-metric="${metric}"]`);
+      const pressed = await page.evaluate(`document.querySelector('#rank-metrics button[data-metric="${metric}"]').getAttribute('aria-pressed')`);
+      expect(pressed).toBe("true");
+      expect(await page.evaluate("document.querySelectorAll('.bar-row').length")).toBe(4);
+    }
+
+    const firstKeyName = await page.evaluate("document.querySelector('.bar-row .bar-name-text').textContent");
+    await page.click(".bar-row");
+    await page.waitFor("document.querySelector('.chip') !== null", { label: "selected key chip" });
+    const selected = await page.evaluate(`(() => ({
+      rows: document.querySelectorAll("#detail-body tr").length,
+      heatRows: document.querySelectorAll("#heat-table tbody tr").length,
+      diagnostics: document.querySelectorAll(".diag-card").length,
+      title: document.querySelector(".diag-title")?.textContent,
+    }))()`);
+    expect(selected.rows).toBe(1);
+    expect(selected.heatRows).toBe(1);
+    expect(selected.diagnostics).toBe(4);
+    expect(selected.title).toBe(firstKeyName);
+
+    await page.click(".chip-remove");
+    await page.waitFor("document.querySelector('.chip') === null", { label: "chip cleared" });
+    expect(await page.evaluate("document.querySelectorAll('#detail-body tr').length")).toBe(4);
+    expect(await page.evaluate("document.querySelectorAll('.diag-card').length")).toBe(6);
+
+    await page.click("#btn-pricing");
+    await page.waitFor("document.querySelector('#pricing-drawer').hidden === false && document.querySelector('#opt-fx').value !== ''", {
+      label: "pricing drawer open",
+    });
+    await page.evaluate(`(() => {
+      document.querySelector("#opt-fx").value = "7.5";
+      document.querySelector("#opt-anon").value = "show";
+      document.querySelector("#opt-zero").value = "freechan";
+      document.querySelector("#opt-mult").value = JSON.stringify({ anthropic: 2 }, null, 2);
+      document.querySelector("#opt-rates").value = "{}";
+    })()`);
+    await page.click("#btn-save-options");
+    await page.waitFor("document.querySelector('#pricing-status').textContent === '已保存'", { label: "options saved" });
+
+    const persisted = await fetch(`http://127.0.0.1:${fixture.service.port}/api/options`, {
+      headers: { "X-Magpie-Plugin-Token": fixture.service.token },
+    }).then((response) => response.json());
+    expect(persisted.currency).toBe("cny");
+    expect(persisted.usdCny).toBe(7.5);
+    expect(persisted.includeAnonymous).toBe(true);
+    expect(persisted.pricing.zeroCostProviders).toEqual(["freechan"]);
+    expect(persisted.pricing.providerMultipliers).toEqual({ anthropic: 2 });
+
+    await page.waitFor(`(() => {
+      const row = [...document.querySelectorAll("#detail-body tr")].find((item) => item.textContent.includes("Beta"));
+      return row && row.children[9].textContent.includes("0.00");
+    })()`, { label: "zero-cost provider recalculated" });
+    expect(await page.evaluate(`(() => {
+      const row = [...document.querySelectorAll("#detail-body tr")].find((item) => item.textContent.includes("Alpha"));
+      return row.children[9].textContent;
+    })()`)).toMatch(/^¥\d/);
+    const alphaCost = await page.evaluate(`(() => {
+      const row = [...document.querySelectorAll("#detail-body tr")].find((item) => item.textContent.includes("Alpha"));
+      return Number(row.children[9].textContent.replace(/[^0-9.]/g, ""));
+    })()`);
+    expect(alphaCost).toBeGreaterThan(3.5);
+
+    await page.click('#currency-switch button[data-currency="usd"]');
+    await page.waitFor(`(() => {
+      const row = [...document.querySelectorAll("#detail-body tr")].find((item) => item.textContent.includes("Alpha"));
+      return row && row.children[9].textContent.startsWith("$");
+    })()`, { label: "USD currency switch" });
+    expect(await page.evaluate("document.querySelectorAll('#currency-switch button[aria-pressed=\"true\"]')[0].dataset.currency")).toBe("usd");
+
+    await browser.setDownloads(fixture.downloadDir);
+    await page.click("#btn-csv");
+    let csvPath = "";
+    for (let attempt = 0; attempt < 60 && !csvPath; attempt += 1) {
+      const files = await fs.readdir(fixture.downloadDir);
+      const csv = files.find((name) => name.endsWith(".csv"));
+      if (csv) csvPath = path.join(fixture.downloadDir, csv);
+      if (!csvPath) await sleep(100);
+    }
+    expect(csvPath).not.toBe("");
+    const csv = await fs.readFile(csvPath, "utf8");
+    expect(csv.startsWith("﻿")).toBe(true);
+    expect(csv.replace(/^﻿/, "").split("\r\n")[0].split(",")).toHaveLength(11);
+
+    expect(failures.filter((entry) => entry.includes("_magpie") || entry.includes("localhost"))).toEqual([]);
+  } finally {
+    off();
+    await page.close();
+    await host.close();
+    await fixture.service.close();
+    await fs.rm(fixture.root, { recursive: true, force: true }).catch(() => {});
+  }
+}, 120000);
+
+e2eTest("800x900 proxy flow: responsive layout, empty state and disconnect recovery", async () => {
+  const fixture = await startFixture();
+  const host = await startFakeMagpie({ servicePort: fixture.service.port, mode: "web" });
+  const page = await browser.newPage();
+  const responses = [];
+  const off = browser.onEvent((method, params, sessionId) => {
+    if (sessionId !== page.sessionId) return;
+    if (method === "Network.responseReceived" && params.response.url.includes(host.servicePath)) {
+      responses.push({ url: params.response.url, status: params.response.status });
+    }
+  });
+  try {
+    await page.viewport(800, 900);
+    await page.goto(host.pageUrl);
+    await page.waitFor("document.body?.dataset.state === 'ready'", { timeout: 20000, label: "proxy dashboard ready" });
+    expect(await page.evaluate("location.pathname.includes('/_magpie/service/')")).toBe(true);
+
+    const layout = await page.evaluate(`(() => {
+      const wrap = document.querySelector("#table-wrap");
+      const heat = document.querySelector("#heat-wrap");
+      return {
+        scrollWidth: document.documentElement.scrollWidth,
+        innerWidth: window.innerWidth,
+        tableOverflow: wrap.scrollWidth > wrap.clientWidth,
+        heatOverflow: heat.scrollWidth >= heat.clientWidth,
+        kpis: document.querySelectorAll("#kpi-grid .kpi").length,
+        kpiColumns: getComputedStyle(document.querySelector("#kpi-grid")).gridTemplateColumns.split(" ").length,
+      };
+    })()`);
+    expect(layout.scrollWidth).toBeLessThanOrEqual(layout.innerWidth);
+    expect(layout.tableOverflow).toBe(true);
+    expect(layout.kpis).toBe(4);
+    expect(layout.kpiColumns).toBe(2);
+
+    const failed = responses.filter((entry) => entry.status === 404);
+    expect(failed).toEqual([]);
+
+    await page.evaluate(`(() => {
+      const from = document.querySelector("#date-from");
+      const to = document.querySelector("#date-to");
+      from.value = "2030-01-01";
+      to.value = "2030-01-02";
+      to.dispatchEvent(new Event("change", { bubbles: true }));
+    })()`);
+    await page.waitFor("document.body.dataset.state === 'empty'", { label: "empty state" });
+    const empty = await page.evaluate(`(() => ({
+      title: document.querySelector("#state-panel h2")?.textContent,
+      button: document.querySelector("#state-panel .btn")?.textContent,
+      sectionsHidden: [...document.querySelectorAll(".section")].every((section) => section.hidden),
+    }))()`);
+    expect(empty.title).toBe("所选时间区间暂无 Key 用量记录");
+    expect(empty.button).toBe("切回全部有效日志");
+    expect(empty.sectionsHidden).toBe(true);
+
+    await page.click("#state-panel .btn");
+    await page.waitFor("document.body.dataset.state === 'ready'", { label: "empty state recovered" });
+
+    host.state.failApi = true;
+    await page.click('#range-presets button[data-preset="today"]');
+    await page.waitFor("document.body.dataset.state === 'error'", { label: "error state" });
+    const error = await page.evaluate(`(() => ({
+      title: document.querySelector("#state-panel h2")?.textContent,
+      detail: document.querySelector("#state-panel p")?.textContent,
+      button: document.querySelector("#state-panel .btn")?.textContent,
+    }))()`);
+    expect(error.title).toBe("本地服务连接失败");
+    expect(error.detail).toContain("HTTP 502");
+    expect(error.button).toBe("重试连接");
+
+    host.state.failApi = false;
+    await page.click("#state-panel .btn");
+    await page.waitFor("document.body.dataset.state === 'ready'", { label: "disconnect recovered" });
+    expect(await page.evaluate("document.querySelectorAll('#detail-body tr').length")).toBe(4);
+  } finally {
+    off();
+    await page.close();
+    await host.close();
+    await fixture.service.close();
+    await fs.rm(fixture.root, { recursive: true, force: true }).catch(() => {});
+  }
+}, 120000);
