@@ -1,7 +1,7 @@
-import { startServer } from "./lib/server.mjs";
+import { startUiServer } from "./lib/ui-server.mjs";
 
 const port = Number(process.env.MAGPIE_KEY_USAGE_PORT) || undefined;
-const service = await startServer({ port, options: {} });
+const service = await startUiServer({ port, options: {} });
 console.log(`[magpie-page-key-usage] listening on http://127.0.0.1:${service.port}`);
 
 let closing = false;

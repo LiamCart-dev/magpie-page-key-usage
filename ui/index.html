@@ -1,0 +1,169 @@
+<!doctype html>
+<html lang="__MAGPIE_KEY_USAGE_LANG__">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="magpie-key-usage-token" content="__MAGPIE_KEY_USAGE_TOKEN__">
+  <meta name="magpie-key-usage-theme" content="__MAGPIE_KEY_USAGE_THEME__">
+  <meta name="magpie-key-usage-lang" content="__MAGPIE_KEY_USAGE_LANG__">
+  <title>Key 用量分析</title>
+  <link rel="icon" href="icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body data-state="loading">
+  <div class="app">
+    <header class="toolbar">
+      <div class="title-group">
+        <div class="title-row">
+          <h1>Key 用量分析</h1>
+          <span class="tag" id="scope-tag">标准页面插件</span>
+        </div>
+        <div class="meta-line" id="meta-line">正在读取区间元信息…</div>
+      </div>
+      <div class="controls">
+        <div class="seg" id="range-presets" role="group" aria-label="快捷时间范围">
+          <button type="button" data-preset="today">今日</button>
+          <button type="button" data-preset="7d">近7天</button>
+          <button type="button" data-preset="30d">近30天</button>
+          <button type="button" data-preset="month">本月</button>
+          <button type="button" data-preset="all" aria-pressed="true">全部有效日志</button>
+        </div>
+        <div class="date-range" role="group" aria-label="自定义日期区间">
+          <input type="date" id="date-from" aria-label="开始日期">
+          <span>至</span>
+          <input type="date" id="date-to" aria-label="结束日期">
+        </div>
+        <div class="seg" id="currency-switch" role="group" aria-label="货币单位">
+          <button type="button" data-currency="cny" aria-pressed="true">CNY ¥</button>
+          <button type="button" data-currency="usd">USD $</button>
+        </div>
+        <button class="btn" id="btn-pricing" type="button" aria-expanded="false" aria-controls="pricing-drawer">计费口径</button>
+        <button class="btn" id="btn-csv" type="button">导出 CSV</button>
+      </div>
+    </header>
+
+    <section class="pricing-drawer" id="pricing-drawer" aria-label="计费口径配置" hidden>
+      <div class="drawer-head">
+        <h2>计费口径配置</h2>
+        <span class="muted">按 Magpie 官方目录价估算，可覆盖通道倍率或声明零费通道</span>
+      </div>
+      <div class="pricing-grid">
+        <div class="field">
+          <label for="opt-fx">USD / CNY 汇率</label>
+          <input type="number" id="opt-fx" min="0.01" max="100" step="0.01" inputmode="decimal">
+        </div>
+        <div class="field">
+          <label for="opt-anon">匿名请求</label>
+          <select id="opt-anon">
+            <option value="hide">隐藏</option>
+            <option value="show">合并为「(无 Key)」</option>
+          </select>
+        </div>
+        <div class="field wide">
+          <label for="opt-zero">零费通道（英文逗号或换行分隔）</label>
+          <textarea id="opt-zero" rows="2" spellcheck="false"></textarea>
+        </div>
+        <div class="field wide">
+          <label for="opt-mult">通道倍率 JSON</label>
+          <textarea id="opt-mult" rows="3" spellcheck="false"></textarea>
+        </div>
+        <div class="field wide">
+          <label for="opt-rates">自定义费率 JSON</label>
+          <textarea id="opt-rates" rows="4" spellcheck="false"></textarea>
+        </div>
+      </div>
+      <div class="drawer-actions">
+        <span class="drawer-status" id="pricing-status" role="status"></span>
+        <button class="btn primary" id="btn-save-options" type="button">保存</button>
+      </div>
+    </section>
+
+    <div class="subbar">
+      <div class="chips" id="active-chips"></div>
+      <span class="index-status" id="index-status"></span>
+    </div>
+
+    <main class="sections" id="sections">
+      <section class="kpis" id="kpi-grid" aria-live="polite"></section>
+
+      <section class="section" data-slot="ranking">
+        <div class="sec-head">
+          <div>
+            <h2>一、Key 排行榜</h2>
+            <div class="sec-sub">点击排行条联动过滤明细表、热力矩阵与诊断卡；再次点击清除</div>
+          </div>
+          <div class="seg" id="rank-metrics" role="group" aria-label="排行指标">
+            <button type="button" data-metric="totalTokens" aria-pressed="true">总 Token</button>
+            <button type="button" data-metric="cost">估算花费</button>
+            <button type="button" data-metric="input">未命中新输入</button>
+            <button type="button" data-metric="output">输出 Token</button>
+            <button type="button" data-metric="calls">调用次数</button>
+            <button type="button" data-metric="hitRate">缓存命中率</button>
+          </div>
+        </div>
+        <div class="panel">
+          <div class="bars" id="rank-bars"></div>
+        </div>
+      </section>
+
+      <section class="section" data-slot="table">
+        <div class="sec-head">
+          <div>
+            <h2>二、Key 用量明细</h2>
+            <div class="sec-sub">点击列头切换升序/降序；悬停估算花费查看 Token 与计价组成</div>
+          </div>
+        </div>
+        <div class="table-wrap" id="table-wrap">
+          <table class="data" id="detail-table">
+            <thead>
+              <tr>
+                <th scope="col" data-column="keyName" class="sort">Key</th>
+                <th scope="col" data-column="calls" class="sort n">调用次数</th>
+                <th scope="col" data-column="input" class="sort n">新输入 Token</th>
+                <th scope="col" data-column="output" class="sort n">输出 Token</th>
+                <th scope="col" data-column="cacheRead" class="sort n">缓存读 Token</th>
+                <th scope="col" data-column="cacheWrite5m" class="sort n">缓存写 5m</th>
+                <th scope="col" data-column="cacheWrite1h" class="sort n">缓存写 1h</th>
+                <th scope="col" data-column="totalTokens" class="sort n">总 Token</th>
+                <th scope="col" data-column="hitRate" class="sort n">缓存命中率</th>
+                <th scope="col" data-column="cost" class="sort n">估算花费</th>
+                <th scope="col" data-column="errors" class="sort n">错误数</th>
+              </tr>
+            </thead>
+            <tbody id="detail-body"></tbody>
+            <tfoot id="detail-foot"></tfoot>
+          </table>
+        </div>
+      </section>
+
+      <section class="section" data-slot="heat">
+        <div class="sec-head">
+          <div>
+            <h2>三、Key × 日期热力矩阵</h2>
+            <div class="sec-sub" id="heat-sub">区间不超过 31 天按自然日分列，超过 31 天按自然周聚合</div>
+          </div>
+        </div>
+        <div class="table-wrap heat-wrap" id="heat-wrap">
+          <table class="heat" id="heat-table"></table>
+        </div>
+      </section>
+
+      <section class="section" data-slot="diagnostics">
+        <div class="sec-head">
+          <div>
+            <h2>四、规则诊断</h2>
+            <div class="sec-sub" id="diag-sub">基于缓存命中、上下文、错误率与单日尖峰阈值判定</div>
+          </div>
+        </div>
+        <div class="diag-list" id="diag-list"></div>
+      </section>
+
+      <section class="state-panel" id="state-panel" hidden aria-live="polite"></section>
+    </main>
+  </div>
+  <div class="tip" id="tip" role="tooltip"></div>
+  <div class="toast" id="toast" role="status" hidden></div>
+  <script src="bridge.js"></script>
+  <script type="module" src="app.mjs"></script>
+</body>
+</html>
