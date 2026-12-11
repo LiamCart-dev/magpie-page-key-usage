@@ -10,11 +10,21 @@ Magpie 标准插件「Key 用量分析 / Key Usage」。插件由 Magpie Bun plu
 bun run start                    # 手动启动，默认 127.0.0.1:3496
 bun test                         # 单元、构建与 E2E 测试
 bun test test/ui-state.test.mjs  # 纯函数单测
+bun test test/ui-server-port.test.mjs  # 端口重试、复用与接管
 bun test test/e2e.test.mjs       # 真实浏览器 E2E（需要本机 Chrome）
 npm pack --dry-run               # 校验打包内容
 ```
 
 Magpie 宿主加载 `index.mjs` 并调用 `server(input, options)`，服务监听成功后该调用返回 `{ ok: true, port }`。模块导入本身无副作用，不监听端口、不写文件。
+
+### 端口竞争与接管
+
+`startUiServer` 先启动内部 `backend`（随机本地端口），再在目标端口监听前端服务，目标端口默认 3496：
+
+- 端口被旧宿主短暂占用时，每 100ms 重试绑定，最多 16 次（1.6 秒）。旧宿主释放端口后重试绑定成功。
+- 重试期间探测占用端口的 `GET /health`。响应为 `{ ok: true, plugin: "magpie-page-key-usage" }` 时判定为同插件实例，关闭本次启动的临时 `backend`，返回 `reused: true` 与占用端口，不再创建第二个前端监听。
+- 复用后每 1 秒尝试接管端口。持有端口的旧宿主退出后，本次实例重新监听该端口、启动新的 `backend`，并继续提供 `/health` 与 `/api/*`。接管定时器调用 `unref()`，`close()` 清除定时器并关闭接管的前后端。
+- 端口被其他 HTTP 服务占用时拒绝复用，关闭临时 `backend`，抛出 `code = "EADDRINUSE"` 的错误，消息包含端口号；不改绑随机端口。
 
 ## 数据源
 
