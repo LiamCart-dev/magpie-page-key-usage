@@ -35,8 +35,25 @@ Magpie 宿主加载 `index.mjs` 并调用 `server(input, options)`，服务监�
 | Key 名称 | `<配置目录>/caller-keys.json`，数组元素 `{ id, name }` |
 | 索引缓存 | `MAGPIE_KEY_USAGE_CACHE_DIR` → `~/.cache/magpie/key-usage/` |
 | 计费设置 | `<缓存目录>/options.json`，由 `POST /api/options` 写入 |
+| Magpie 缓存目录 | `MAGPIE_CACHE_DIR` → `~/.cache/magpie`，只读解析目录价表与汇率 |
+| 目录价表 | `<Magpie 缓存目录>/models/*.json`、`models.json`、`labs.json`，以及 `~/.cache/opencode/models.json` |
+| 默认汇率 | `<Magpie 缓存目录>/fxrate.json`，结构 `{ rate, at }` |
 
-`usage.jsonl` 与 `caller-keys.json` 只读，服务不写入配置目录。
+`usage.jsonl` 与 `caller-keys.json` 只读，服务不写入配置目录。目录价表文件同样只读；任一文件缺失或 JSON 损坏时跳过该文件，继续使用其余来源与内置价表。
+
+### 目录价表加载
+
+价表按以下来源构建内存索引，来源顺序即选价优先级：
+
+1. `<Magpie 缓存目录>/models/*.json`：每文件一个供应商的在线模型缓存，条目 `{ models: [{ ID, Price }] }`，仅接受 `Price` 非空且非全零的条目。
+2. `<Magpie 缓存目录>/models.json`：`{ [providerId]: { models: { [modelId]: { cost } } } }`，同一规范化模型名被多个供应商定义时，优先一级官方供应商 `deepseek`、`anthropic`、`openai`、`google`、`zhipuai`、`moonshotai`、`minimax`、`alibaba`、`dashscope`、`xai`、`volcengine`、`byteplus`、`tencent-tokenhub`、`mistral`、`cohere`，其次 `openrouter`，最后其余非零报价。
+3. `<Magpie 缓存目录>/labs.json`：`{ "lab/model": { id, cost? } }`。
+4. `~/.cache/opencode/models.json`：结构与 `models.json` 相同，作为最后一级目录来源。
+5. 插件内置 `lib/catalog-rates.mjs` 快照。
+
+每个文件记录 `mtimeMs` 与 `size`，文件变化后下一次查询自动重建索引；单次请求内复用已解析的索引，不重复解析数 MB JSON。
+
+模型名规范化依次执行：转小写；去除最后一个 `provider/` 前缀；空白转 `-` 并把 `.` 视作 `-`、合并连续 `-`；剥离发布后缀 `-ga-\d{6,8}`、`-preview`、`-fast`、`-\d{4,8}`；按最长前缀族匹配（`key-` 或 `key:`）。因此 `deepseek-v4.1-flash`、`deepseek-v4-1-flash-261017`、`deepseek/deepseek-v4.1-flash` 与 `DeepSeek V4.1 Flash 1017` 指向同一条目。
 
 ### 增量索引
 
@@ -89,7 +106,7 @@ from=YYYY-MM-DD&to=YYYY-MM-DD&tz=<IANA>&currency=cny|usd&usdCny=<num>&includeAno
 type PluginOptions = {
   port: number;
   currency: "cny" | "usd";
-  usdCny: number;
+  usdCny: number; // 0 表示读取 <Magpie 缓存目录>/fxrate.json
   includeAnonymous: boolean;
   pricing: {
     source: "magpie-catalog";
@@ -149,11 +166,15 @@ Token 定义：
 费用优先级：
 
 1. `pricing.zeroCostProviders` 命中供应商：费用 `0`，Token 照常计入。
-2. `pricing.customRates[model]`。
-3. 插件内置 Magpie 目录价快照 `lib/catalog-rates.mjs`。
-4. 命中价目后乘以 `pricing.providerMultipliers[provider]`，默认 `1.0`。
+2. `pricing.customRates` 命中：依次匹配 `provider/model`、原始 `model`、规范化模型名键。
+3. 规范化模型名以 `-free` 或 `:free` 结尾：费用 `0`，未定价调用 `0`。
+4. Magpie 本地目录价表，按上文来源顺序选价。
+5. 插件内置 `lib/catalog-rates.mjs` 快照。
+6. 命中价目后乘以 `pricing.providerMultipliers[provider]`，默认 `1.0`。
 
-模型未命中价表时费用为 `0`，并按调用数累计 `unpricedCalls`，不产生 `NaN`。内置价目为 USD/1M Token，`currency = "cny"` 时乘以 `usdCny`。
+模型未命中价表时费用为 `0`，并按调用数累计 `unpricedCalls`，不产生 `NaN`。价目统一为 USD/1M Token，`currency = "cny"` 时乘以 `usdCny`。
+
+`usdCny` 为显式正数时使用该值；为 `0` 或未配置时读取 `<Magpie 缓存目录>/fxrate.json` 的 `rate`；文件缺失、无法解析或 `rate` 非法时回退 `7.3`。历史 `options.json` 中已写入的正数汇率继续生效，设为 `0` 即可改为跟随 Magpie 汇率。
 
 ## 规则诊断
 
