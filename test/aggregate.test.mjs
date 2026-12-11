@@ -172,6 +172,53 @@ test("currency conversion applies the configured CNY rate", async () => {
   expect(result.kpis.cost).toBeCloseTo(3 * 7.3, 10);
 });
 
+test("dynamic catalog prefix fallback keeps aggregated costs finite without unpriced calls", async () => {
+  const catalog = await magpieCache({
+    models: { google: { models: { "gemini-4-argon": { cost: { input: 1.25, output: 10 } } } } },
+  });
+  const records = [
+    record({
+      callerKeyId: "k-prefix",
+      callerKeyName: "Prefix",
+      provider: "google",
+      model: "gemini-4-argon-high",
+      in: 1000000,
+    }),
+    record({
+      callerKeyId: "k-known",
+      callerKeyName: "Known",
+      provider: "anthropic",
+      model: "claude-sonnet-4-5",
+      in: 1000000,
+    }),
+  ];
+  const { result } = await runQuery(records, { currency: "usd" }, { catalog });
+
+  expect(Number.isFinite(result.kpis.cost)).toBe(true);
+  expect(result.kpis.cost).toBeGreaterThan(0);
+  expect(result.kpis.unpricedCalls).toBe(0);
+
+  const dimensionCases = [
+    { dimension: "keys", list: result.keys, field: "keyName", label: "Prefix", hasUnpriced: true },
+    { dimension: "models", list: result.models, field: "model", label: "gemini-4-argon-high", hasUnpriced: true },
+    { dimension: "providers", list: result.providers, field: "provider", label: "google", hasUnpriced: true },
+    { dimension: "days", list: result.days, field: "date", label: "2025-01-01", hasUnpriced: false },
+  ];
+  for (const { dimension, list, field, label, hasUnpriced } of dimensionCases) {
+    const entry = list.find((item) => item[field] === label);
+    expect(entry, dimension).toBeDefined();
+    expect(Number.isFinite(entry.cost), dimension).toBe(true);
+    expect(entry.cost, dimension).toBeGreaterThan(0);
+    if (hasUnpriced) expect(entry.unpricedCalls, dimension).toBe(0);
+  }
+
+  const known = result.keys.find((key) => key.keyName === "Known");
+  expect(known.cost).toBeCloseTo(catalogRate("claude-sonnet-4-5").inputPer1M, 10);
+  expect(known.unpricedCalls).toBe(0);
+  expect(result.kpis.cost).toBeCloseTo(1.25 + catalogRate("claude-sonnet-4-5").inputPer1M, 10);
+  expect(JSON.parse(JSON.stringify(result.kpis.cost))).toBe(result.kpis.cost);
+});
+
 test("includeAnonymous controls whether keyless calls are counted", async () => {
   const records = [
     record({ callerKeyId: "k1", callerKeyName: "Key A", in: 10 }),
