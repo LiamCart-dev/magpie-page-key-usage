@@ -354,6 +354,75 @@ test("usdCny 0 follows fxrate.json, falls back to 7.3 and yields to an explicit 
   expect(explicit.result.kpis.cost).toBeCloseTo(7.5, 10);
 });
 
+test("model comparison reports costShare and avgCostPerCall globally and per key", async () => {
+  const customRates = {
+    "model-a": { inputPer1M: 1, outputPer1M: 0, cacheReadPer1M: 0, cacheWrite5mPer1M: 0, cacheWrite1hPer1M: 0 },
+    "model-b": { inputPer1M: 2, outputPer1M: 0, cacheReadPer1M: 0, cacheWrite5mPer1M: 0, cacheWrite1hPer1M: 0 },
+    "model-c": { inputPer1M: 4, outputPer1M: 0, cacheReadPer1M: 0, cacheWrite5mPer1M: 0, cacheWrite1hPer1M: 0 },
+  };
+  const records = [
+    record({ t: "2025-01-01T00:10:00Z", callerKeyId: "kA", callerKeyName: "Key A", provider: "relay", model: "model-a", in: 1000000 }),
+    record({ t: "2025-01-01T00:20:00Z", callerKeyId: "kA", callerKeyName: "Key A", provider: "relay", model: "model-b", in: 1000000 }),
+    record({ t: "2025-01-02T00:10:00Z", callerKeyId: "kB", callerKeyName: "Key B", provider: "relay", model: "model-b", in: 1000000 }),
+    record({ t: "2025-01-02T00:20:00Z", callerKeyId: "kB", callerKeyName: "Key B", provider: "relay", model: "model-c", in: 1000000 }),
+  ];
+  const { result } = await runQuery(records, {
+    currency: "usd",
+    pricing: { source: "magpie-catalog", customRates },
+  });
+
+  expect(result.models.map((model) => model.model)).toEqual(["model-b", "model-c", "model-a"]);
+  const globalShare = result.models.reduce((sum, model) => sum + model.costShare, 0);
+  expect(globalShare).toBeCloseTo(1, 10);
+  for (const model of result.models) {
+    expect(model.avgCostPerCall).toBeCloseTo(model.cost / model.calls, 10);
+    expect(Number.isFinite(model.costShare)).toBe(true);
+    expect(Number.isFinite(model.avgCostPerCall)).toBe(true);
+  }
+  const globalB = result.models.find((model) => model.model === "model-b");
+  expect(globalB.calls).toBe(2);
+  expect(globalB.cost).toBeCloseTo(4, 10);
+  expect(globalB.costShare).toBeCloseTo(4 / 9, 10);
+  expect(globalB.avgCostPerCall).toBeCloseTo(2, 10);
+
+  expect(Object.keys(result.keyModels).sort()).toEqual(["kA", "kB"]);
+  expect(result.keyModels.kA.map((model) => model.model)).toEqual(["model-b", "model-a"]);
+  expect(result.keyModels.kA.reduce((sum, model) => sum + model.costShare, 0)).toBeCloseTo(1, 10);
+  expect(result.keyModels.kA.map((model) => model.cost)).toEqual([2, 1]);
+  expect(result.keyModels.kB.map((model) => model.model)).toEqual(["model-c", "model-b"]);
+  expect(result.keyModels.kB.reduce((sum, model) => sum + model.costShare, 0)).toBeCloseTo(1, 10);
+  expect(result.keyModels.kB.find((model) => model.model === "model-b").costShare).toBeCloseTo(1 / 3, 10);
+  expect(result.keyModels.kA.some((model) => model.model === "model-c")).toBe(false);
+});
+
+test("blank model names fall back to (未知模型) and zero-cost scopes stay finite", async () => {
+  const records = [
+    record({ t: "2025-01-01T00:10:00Z", callerKeyId: "k1", callerKeyName: "Key A", provider: "freechan", model: "", in: 1000 }),
+    record({ t: "2025-01-01T00:20:00Z", callerKeyId: "k1", callerKeyName: "Key A", provider: "freechan", model: "   ", in: 2000 }),
+    record({ t: "2025-01-01T00:30:00Z", callerKeyId: "k1", callerKeyName: "Key A", provider: "other", model: "no-such-model-xyz", in: 3000 }),
+  ];
+  const { result } = await runQuery(records, {
+    currency: "usd",
+    pricing: { source: "magpie-catalog", zeroCostProviders: ["freechan"] },
+  });
+
+  expect(result.models.map((model) => model.model).sort()).toEqual(["(未知模型)", "no-such-model-xyz"]);
+  const unknown = result.models.find((model) => model.model === "(未知模型)");
+  expect(unknown.calls).toBe(2);
+  expect(unknown.cost).toBe(0);
+  expect(unknown.costShare).toBe(0);
+  expect(unknown.avgCostPerCall).toBe(0);
+  expect(result.kpis.cost).toBe(0);
+  for (const model of result.models) {
+    expect(Number.isFinite(model.costShare)).toBe(true);
+    expect(Number.isFinite(model.avgCostPerCall)).toBe(true);
+    expect(model.costShare).toBe(0);
+    expect(model.avgCostPerCall).toBe(0);
+  }
+  expect(result.keyModels.k1.map((model) => model.model).sort()).toEqual(["(未知模型)", "no-such-model-xyz"]);
+  expect(result.keyModels.k1.every((model) => model.costShare === 0 && model.avgCostPerCall === 0)).toBe(true);
+});
+
 test("GET /api/usage prices Magpie catalog models and reports zero unpriced calls", async () => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "key-usage-api-"));
   const configDir = path.join(root, "config");

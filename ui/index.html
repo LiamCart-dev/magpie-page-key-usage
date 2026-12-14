@@ -90,7 +90,7 @@
         <div class="sec-head">
           <div>
             <h2>一、Key 排行榜</h2>
-            <div class="sec-sub">点击排行条联动过滤明细表、热力矩阵与诊断卡；再次点击清除</div>
+            <div class="sec-sub">点击排行条联动过滤明细表、模型对比、热力矩阵与诊断卡；再次点击清除</div>
           </div>
           <div class="seg" id="rank-metrics" role="group" aria-label="排行指标">
             <button type="button" data-metric="totalTokens" aria-pressed="true">总 Token</button>
@@ -136,10 +136,53 @@
         </div>
       </section>
 
+      <section class="section" data-slot="model-comparison">
+        <div class="sec-head">
+          <div>
+            <h2>三、模型用量对比</h2>
+            <div class="sec-sub" id="model-sub">按估算花费降序展示区间内模型排行与明细</div>
+          </div>
+          <div class="seg" id="model-rank-metrics" role="group" aria-label="模型排行指标">
+            <button type="button" data-metric="cost" aria-pressed="true">估算花费</button>
+            <button type="button" data-metric="totalTokens">总 Token</button>
+            <button type="button" data-metric="calls">调用次数</button>
+            <button type="button" data-metric="avgCostPerCall">平均单次成本</button>
+            <button type="button" data-metric="costShare">费用占比</button>
+            <button type="button" data-metric="hitRate">缓存命中率</button>
+          </div>
+        </div>
+        <div class="panel">
+          <div class="bars" id="model-rank-bars"></div>
+        </div>
+        <div class="table-wrap" id="model-table-wrap">
+          <table class="data" id="model-detail-table">
+            <thead>
+              <tr>
+                <th scope="col" data-column="model" class="sort">模型</th>
+                <th scope="col" data-column="calls" class="sort n">调用次数</th>
+                <th scope="col" data-column="cost" class="sort n">估算花费</th>
+                <th scope="col" data-column="costShare" class="sort n">费用占比</th>
+                <th scope="col" data-column="avgCostPerCall" class="sort n">平均单次成本</th>
+                <th scope="col" data-column="totalTokens" class="sort n">总 Token</th>
+                <th scope="col" data-column="hitRate" class="sort n">缓存命中率</th>
+                <th scope="col" data-column="input" class="sort n">新输入 Token</th>
+                <th scope="col" data-column="output" class="sort n">输出 Token</th>
+                <th scope="col" data-column="cacheRead" class="sort n">缓存读 Token</th>
+                <th scope="col" data-column="cacheWrite5m" class="sort n">缓存写 5m</th>
+                <th scope="col" data-column="cacheWrite1h" class="sort n">缓存写 1h</th>
+                <th scope="col" data-column="errors" class="sort n">错误数</th>
+              </tr>
+            </thead>
+            <tbody id="model-detail-body"></tbody>
+            <tfoot id="model-detail-foot"></tfoot>
+          </table>
+        </div>
+      </section>
+
       <section class="section" data-slot="heat">
         <div class="sec-head">
           <div>
-            <h2>三、Key × 日期热力矩阵</h2>
+            <h2>四、Key × 日期热力矩阵</h2>
             <div class="sec-sub" id="heat-sub">区间不超过 31 天按自然日分列，超过 31 天按自然周聚合</div>
           </div>
         </div>
@@ -151,7 +194,7 @@
       <section class="section" data-slot="diagnostics">
         <div class="sec-head">
           <div>
-            <h2>四、规则诊断</h2>
+            <h2>五、规则诊断</h2>
             <div class="sec-sub" id="diag-sub">基于缓存命中、上下文、错误率与单日尖峰阈值判定</div>
           </div>
         </div>

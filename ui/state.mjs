@@ -29,6 +29,31 @@ export const COLUMNS = Object.freeze([
   { id: "errors", label: "错误数", kind: "number" },
 ]);
 
+export const MODEL_METRICS = Object.freeze([
+  { id: "cost", label: "估算花费" },
+  { id: "totalTokens", label: "总 Token" },
+  { id: "calls", label: "调用次数" },
+  { id: "avgCostPerCall", label: "平均单次成本" },
+  { id: "costShare", label: "费用占比" },
+  { id: "hitRate", label: "缓存命中率" },
+]);
+
+export const MODEL_COLUMNS = Object.freeze([
+  { id: "model", label: "模型", kind: "text" },
+  { id: "calls", label: "调用次数", kind: "number" },
+  { id: "cost", label: "估算花费", kind: "cost" },
+  { id: "costShare", label: "费用占比", kind: "percent" },
+  { id: "avgCostPerCall", label: "平均单次成本", kind: "perCall" },
+  { id: "totalTokens", label: "总 Token", kind: "number" },
+  { id: "hitRate", label: "缓存命中率", kind: "percent" },
+  { id: "input", label: "新输入 Token", kind: "number" },
+  { id: "output", label: "输出 Token", kind: "number" },
+  { id: "cacheRead", label: "缓存读 Token", kind: "number" },
+  { id: "cacheWrite5m", label: "缓存写 5m", kind: "number" },
+  { id: "cacheWrite1h", label: "缓存写 1h", kind: "number" },
+  { id: "errors", label: "错误数", kind: "number" },
+]);
+
 const DAY_MS = 24 * 60 * 60 * 1000;
 const numberFormat = new Intl.NumberFormat("zh-CN");
 
@@ -201,6 +226,81 @@ export function totals(rows) {
   return { ...sum, hitRate: denominator > 0 ? sum.cacheRead / denominator : 0, keys: (rows || []).length };
 }
 
+export function modelMetricId(metricId) {
+  return MODEL_METRICS.some((item) => item.id === metricId) ? metricId : "cost";
+}
+
+export function modelMetricValue(row, metricId) {
+  const value = row?.[modelMetricId(metricId)];
+  return Number.isFinite(value) ? value : 0;
+}
+
+export function modelRows(data, selectedKey) {
+  if (selectedKey) {
+    const rows = data?.keyModels?.[selectedKey];
+    return Array.isArray(rows) ? [...rows] : [];
+  }
+  return Array.isArray(data?.models) ? [...data.models] : [];
+}
+
+export function sortModelRows(rows, sort) {
+  const column = MODEL_COLUMNS.find((item) => item.id === sort?.column) || MODEL_COLUMNS[0];
+  const direction = sort?.direction === "asc" ? 1 : -1;
+  return [...(rows || [])].sort((left, right) => {
+    if (column.kind === "text") {
+      return String(left.model ?? "").localeCompare(String(right.model ?? ""), "zh-CN") * direction;
+    }
+    const delta = modelMetricValue(left, column.id) - modelMetricValue(right, column.id);
+    if (delta !== 0) return delta * direction;
+    return String(left.model ?? "").localeCompare(String(right.model ?? ""), "zh-CN");
+  });
+}
+
+export function nextModelSort(sort, columnId) {
+  if (sort.column === columnId) {
+    return { column: columnId, direction: sort.direction === "desc" ? "asc" : "desc" };
+  }
+  const column = MODEL_COLUMNS.find((item) => item.id === columnId) || MODEL_COLUMNS[0];
+  return { column: columnId, direction: column.kind === "text" ? "asc" : "desc" };
+}
+
+export function modelTotals(rows) {
+  const sum = {
+    calls: 0,
+    input: 0,
+    output: 0,
+    cacheRead: 0,
+    cacheWrite5m: 0,
+    cacheWrite1h: 0,
+    totalTokens: 0,
+    errors: 0,
+    cost: 0,
+    costShare: 0,
+  };
+  for (const row of rows || []) {
+    for (const key of Object.keys(sum)) {
+      const value = row?.[key];
+      sum[key] += Number.isFinite(value) ? value : 0;
+    }
+  }
+  const denominator = sum.input + sum.cacheRead + sum.cacheWrite5m + sum.cacheWrite1h;
+  return {
+    ...sum,
+    hitRate: denominator > 0 ? sum.cacheRead / denominator : 0,
+    avgCostPerCall: sum.calls > 0 ? sum.cost / sum.calls : 0,
+    models: (rows || []).length,
+  };
+}
+
+export function modelMetricText(metricId, value, currency) {
+  const id = modelMetricId(metricId);
+  if (id === "cost") return formatCost(value, currency);
+  if (id === "calls") return `${formatNumber(value)} 次`;
+  if (id === "avgCostPerCall") return formatCostPerCall(value, currency);
+  if (id === "costShare" || id === "hitRate") return formatPercent(value);
+  return formatTokens(value);
+}
+
 export function diagnosticsForKey(key, cells) {
   const active = (cells || []).filter((cell) => cell.calls > 0);
   const tokens = active.map((cell) => cell.totalTokens);
@@ -271,6 +371,12 @@ export function formatCost(value, currency) {
   const symbol = currency === "usd" ? "$" : "¥";
   const number = Number.isFinite(value) ? value : 0;
   return `${symbol}${number.toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+}
+
+export function formatCostPerCall(value, currency) {
+  const symbol = currency === "usd" ? "$" : "¥";
+  const number = Number.isFinite(value) ? value : 0;
+  return `${symbol}${number.toFixed(4)}`;
 }
 
 export function formatPercent(value) {
