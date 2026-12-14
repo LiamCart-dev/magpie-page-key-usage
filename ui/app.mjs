@@ -1,11 +1,14 @@
 import {
   COLUMNS,
   METRICS,
+  MODEL_COLUMNS,
+  MODEL_METRICS,
   apiPath,
   computePreset,
   diagnosticsForKey,
   filterRows,
   formatCost,
+  formatCostPerCall,
   formatNumber,
   formatPercent,
   formatTokens,
@@ -13,7 +16,13 @@ import {
   heatRows,
   metaRange,
   metricValue,
+  modelMetricText,
+  modelMetricValue,
+  modelRows,
+  modelTotals,
+  nextModelSort,
   nextSort,
+  sortModelRows,
   sortRows,
   totals,
 } from "./state.mjs";
@@ -31,6 +40,8 @@ const state = {
   includeAnonymous: false,
   metric: "totalTokens",
   sort: { column: "totalTokens", direction: "desc" },
+  modelMetric: "cost",
+  modelSort: { column: "cost", direction: "desc" },
   selectedKey: null,
   selectedName: "",
   data: null,
@@ -81,7 +92,7 @@ function followLanguage(value) {
 
 function setBusy(busy) {
   state.loading = busy;
-  for (const element of qsa(".controls button, .controls input, #rank-metrics button")) {
+  for (const element of qsa(".controls button, .controls input, #rank-metrics button, #model-rank-metrics button")) {
     element.disabled = busy;
   }
   document.body.setAttribute("aria-busy", busy ? "true" : "false");
@@ -209,6 +220,17 @@ function renderLoading() {
   row.append(cell);
   body.append(row);
   clear(byId("detail-foot"));
+  const modelBars = byId("model-rank-bars");
+  clear(modelBars);
+  modelBars.append(node("div", "placeholder", "正在加载区间用量数据…"));
+  const modelBody = byId("model-detail-body");
+  clear(modelBody);
+  const modelRow = node("tr");
+  const modelCell = node("td", "placeholder", "正在加载区间用量数据…");
+  modelCell.colSpan = 13;
+  modelRow.append(modelCell);
+  modelBody.append(modelRow);
+  clear(byId("model-detail-foot"));
   const heat = byId("heat-table");
   clear(heat);
   const heatRow = node("tr");
@@ -444,6 +466,131 @@ function renderTable(data) {
   foot.append(footRow);
 }
 
+function modelCellText(column, row) {
+  if (column.kind === "text") return row.model;
+  if (column.kind === "cost") return formatCost(row.cost, state.currency);
+  if (column.kind === "perCall") return formatCostPerCall(row.avgCostPerCall, state.currency);
+  if (column.kind === "percent") return formatPercent(metricValue(row, column.id));
+  return formatNumber(metricValue(row, column.id));
+}
+
+function renderModelBars(rows) {
+  const bars = byId("model-rank-bars");
+  clear(bars);
+  if (!rows.length) {
+    bars.append(node("div", "placeholder", "所选筛选条件下暂无模型记录"));
+    return;
+  }
+  const metric = state.modelMetric;
+  const metricLabel = MODEL_METRICS.find((item) => item.id === metric)?.label || "";
+  const percentMetric = metric === "hitRate" || metric === "costShare";
+  const ranked = [...rows].sort(
+    (left, right) =>
+      modelMetricValue(right, metric) - modelMetricValue(left, metric) ||
+      String(left.model).localeCompare(String(right.model), "zh-CN"),
+  );
+  const max = ranked.reduce((peak, row) => Math.max(peak, modelMetricValue(row, metric)), 0);
+  const sum = ranked.reduce((total, row) => total + modelMetricValue(row, metric), 0);
+  ranked.forEach((row, index) => {
+    const value = modelMetricValue(row, metric);
+    const bar = node("div", "bar-row static");
+    const name = node("div", "bar-name");
+    name.append(node("span", `rank-badge${index < 3 ? " top" : ""}`, String(index + 1)), node("span", "bar-name-text", row.model));
+    const track = node("div", "track");
+    const width = percentMetric
+      ? Math.max(2, Math.min(100, value * 100))
+      : max > 0
+        ? Math.max(2, (value / max) * 100)
+        : 2;
+    const fill = node("div", `fill${metric === "cost" ? " alt" : metric === "hitRate" ? " good" : ""}`);
+    fill.style.width = `${width.toFixed(1)}%`;
+    track.append(fill);
+    const valueLine = node("div", "bar-value");
+    valueLine.append(modelMetricText(metric, value, state.currency));
+    if (sum > 0 && !percentMetric) {
+      valueLine.append(node("small", "", ` · ${((value / sum) * 100).toFixed(1)}%`));
+    }
+    bar.append(name, track, valueLine);
+    setTip(
+      bar,
+      `${row.model} · ${metricLabel} ${modelMetricText(metric, value, state.currency)} · 调用 ${formatNumber(row.calls)} 次 · 命中率 ${formatPercent(row.hitRate)}`,
+    );
+    bars.append(bar);
+  });
+}
+
+function renderModelTable(rows) {
+  for (const header of qsa("#model-detail-table thead th")) {
+    const column = MODEL_COLUMNS.find((item) => item.id === header.dataset.column);
+    const active = state.modelSort.column === header.dataset.column;
+    header.textContent = `${column?.label || header.dataset.column}${active ? (state.modelSort.direction === "desc" ? " ↓" : " ↑") : ""}`;
+    header.classList.toggle("on", active);
+    header.setAttribute("aria-sort", active ? (state.modelSort.direction === "desc" ? "descending" : "ascending") : "none");
+  }
+  const sorted = sortModelRows(rows, state.modelSort);
+  const body = byId("model-detail-body");
+  clear(body);
+  if (!sorted.length) {
+    const row = node("tr");
+    const cell = node("td", "placeholder", "所选筛选条件下暂无模型记录");
+    cell.colSpan = 13;
+    row.append(cell);
+    body.append(row);
+  }
+  for (const item of sorted) {
+    const row = node("tr");
+    const modelCell = node("td", "model-cell");
+    const name = node("span", "key-name", item.model);
+    setTip(name, item.model);
+    modelCell.append(name);
+    row.append(modelCell);
+    for (const column of MODEL_COLUMNS.slice(1)) {
+      const cell = node("td", column.kind === "text" ? "" : "n", modelCellText(column, item));
+      if (column.id === "cost") {
+        cell.classList.add("strong");
+        setTip(cell, costTooltip(item));
+      }
+      if (column.id === "costShare") setTip(cell, `费用占比 ${formatPercent(item.costShare)}`);
+      if (column.id === "avgCostPerCall") setTip(cell, `平均单次成本 ${formatCostPerCall(item.avgCostPerCall, state.currency)} · 调用 ${formatNumber(item.calls)} 次`);
+      row.append(cell);
+    }
+    body.append(row);
+  }
+  const sums = modelTotals(sorted);
+  const foot = byId("model-detail-foot");
+  clear(foot);
+  const footRow = node("tr");
+  footRow.append(
+    node("td", "", `合计（${sums.models} 个模型）`),
+    node("td", "n", formatNumber(sums.calls)),
+    node("td", "n", formatCost(sums.cost, state.currency)),
+    node("td", "n", formatPercent(sums.costShare)),
+    node("td", "n", formatCostPerCall(sums.avgCostPerCall, state.currency)),
+    node("td", "n", formatNumber(sums.totalTokens)),
+    node("td", "n", formatPercent(sums.hitRate)),
+    node("td", "n", formatNumber(sums.input)),
+    node("td", "n", formatNumber(sums.output)),
+    node("td", "n", formatNumber(sums.cacheRead)),
+    node("td", "n", formatNumber(sums.cacheWrite5m)),
+    node("td", "n", formatNumber(sums.cacheWrite1h)),
+    node("td", "n", formatNumber(sums.errors)),
+  );
+  foot.append(footRow);
+}
+
+function renderModelComparison(data) {
+  for (const button of qsa("#model-rank-metrics button")) {
+    button.setAttribute("aria-pressed", button.dataset.metric === state.modelMetric ? "true" : "false");
+  }
+  const rows = modelRows(data, state.selectedKey);
+  const metricLabel = MODEL_METRICS.find((item) => item.id === state.modelMetric)?.label || "";
+  byId("model-sub").textContent = state.selectedKey
+    ? `已按 Key「${state.selectedName}」过滤 · 按${metricLabel}降序展示排行条`
+    : `区间内全部 ${rows.length} 个模型 · 按${metricLabel}降序展示排行条`;
+  renderModelBars(rows);
+  renderModelTable(rows);
+}
+
 function renderHeat(data) {
   const range = metaRange(data, state.preset);
   const from = state.from || range.from;
@@ -552,6 +699,7 @@ function renderReady() {
   renderKpis(data);
   renderRanking(data);
   renderTable(data);
+  renderModelComparison(data);
   renderHeat(data);
   renderDiagnostics(data);
 }
@@ -682,6 +830,32 @@ function bindSorting() {
     header.tabIndex = 0;
     const apply = () => {
       state.sort = nextSort(state.sort, header.dataset.column);
+      if (state.data) renderReady();
+    };
+    header.addEventListener("click", apply);
+    header.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" || event.key === " ") {
+        event.preventDefault();
+        apply();
+      }
+    });
+  }
+}
+
+function bindModelMetrics() {
+  for (const button of qsa("#model-rank-metrics button")) {
+    button.addEventListener("click", () => {
+      state.modelMetric = button.dataset.metric;
+      if (state.data) renderReady();
+    });
+  }
+}
+
+function bindModelSorting() {
+  for (const header of qsa("#model-detail-table thead th")) {
+    header.tabIndex = 0;
+    const apply = () => {
+      state.modelSort = nextModelSort(state.modelSort, header.dataset.column);
       if (state.data) renderReady();
     };
     header.addEventListener("click", apply);
@@ -869,6 +1043,8 @@ function init() {
   bindCurrency();
   bindMetrics();
   bindSorting();
+  bindModelMetrics();
+  bindModelSorting();
   bindDrawer();
   bindCsv();
   bindTooltip();

@@ -52,10 +52,10 @@ const CHROME = findChrome();
 function sampleRecords() {
   const today = localDay();
   const keys = [
-    { id: "k1", name: "Alpha", provider: "anthropic", status: 200, weight: 1 },
-    { id: "k2", name: "Beta", provider: "freechan", status: 200, weight: 1.4 },
-    { id: "k3", name: '<img src=x onerror="window.__xss=1">', provider: "anthropic", status: 200, weight: 0.7 },
-    { id: "k4", name: "LongKeyNameOverTwentyFourCharactersXYZ", provider: "anthropic", status: 500, weight: 0.5 },
+    { id: "k1", name: "Alpha", provider: "anthropic", model: "claude-sonnet-4-5", status: 200, weight: 1 },
+    { id: "k2", name: "Beta", provider: "freechan", model: "claude-sonnet-4-5", status: 200, weight: 1.4 },
+    { id: "k3", name: '<img src=x onerror="window.__xss=1">', provider: "anthropic", model: "gpt-5", status: 200, weight: 0.7 },
+    { id: "k4", name: "LongKeyNameOverTwentyFourCharactersXYZ", provider: "anthropic", model: "", status: 500, weight: 0.5 },
   ];
   const offsets = [0, -3, -6, -9];
   const records = [];
@@ -67,7 +67,7 @@ function sampleRecords() {
       records.push({
         t: `${addDays(today, offset)}T12:0${Number(key.id.slice(1))}:00Z`,
         provider: key.provider,
-        model: "claude-sonnet-4-5",
+        model: key.model,
         in: Math.round(base * calls),
         out: Math.round(base * 0.2 * calls),
         cache_read: Math.round(base * 1.6 * calls),
@@ -431,6 +431,9 @@ e2eTest("1440x900 desktop flow: render, filter, rank, select, pricing and CSV", 
       failures.push(`${params.response.status} ${params.response.url}`);
     }
     if (method === "Network.loadingFailed") failures.push(`failed ${params.errorText}`);
+    if (method === "Runtime.exceptionThrown") {
+      failures.push(`exception ${params.exceptionDetails?.exception?.description || params.exceptionDetails?.text}`);
+    }
   });
   try {
     await page.viewport(1440, 900);
@@ -441,7 +444,14 @@ e2eTest("1440x900 desktop flow: render, filter, rank, select, pricing and CSV", 
     const snapshot = await page.evaluate(`(() => ({
       title: document.title,
       kpis: document.querySelectorAll("#kpi-grid .kpi").length,
-      bars: document.querySelectorAll(".bar-row").length,
+      bars: document.querySelectorAll("#rank-bars .bar-row").length,
+      modelBars: [...document.querySelectorAll("#model-rank-bars .bar-row .bar-name-text")].map((element) => element.textContent),
+      modelHeaders: document.querySelectorAll("#model-detail-table thead th").length,
+      modelRows: document.querySelectorAll("#model-detail-body tr").length,
+      modelFoot: document.querySelector("#model-detail-foot")?.textContent || "",
+      modelNames: [...document.querySelectorAll("#model-detail-body .key-name")].map((element) => element.textContent),
+      modelMetrics: document.querySelectorAll("#model-rank-metrics button").length,
+      sectionOrder: [...document.querySelectorAll(".section")].map((section) => section.dataset.slot),
       headers: document.querySelectorAll("#detail-table thead th").length,
       rows: document.querySelectorAll("#detail-body tr").length,
       foot: document.querySelector("#detail-foot")?.textContent || "",
@@ -457,6 +467,14 @@ e2eTest("1440x900 desktop flow: render, filter, rank, select, pricing and CSV", 
     expect(snapshot.title).toBe("Key 用量分析");
     expect(snapshot.kpis).toBe(4);
     expect(snapshot.bars).toBe(4);
+    expect(snapshot.sectionOrder).toEqual(["ranking", "table", "model-comparison", "heat", "diagnostics"]);
+    expect(snapshot.modelMetrics).toBe(6);
+    expect(snapshot.modelHeaders).toBe(13);
+    expect(snapshot.modelRows).toBe(3);
+    expect(snapshot.modelFoot).toContain("合计（3 个模型）");
+    expect(snapshot.modelNames).toEqual(["claude-sonnet-4-5", "gpt-5", "(未知模型)"]);
+    expect(snapshot.modelBars).toEqual(snapshot.modelNames);
+    expect(snapshot.modelNames.every((name) => name.trim().length > 0)).toBe(true);
     expect(snapshot.headers).toBe(11);
     expect(snapshot.rows).toBe(4);
     expect(snapshot.foot).toContain("合计（4 个 Key）");
@@ -483,39 +501,82 @@ e2eTest("1440x900 desktop flow: render, filter, rank, select, pricing and CSV", 
       rows: document.querySelectorAll("#detail-body tr").length,
       names: [...document.querySelectorAll("#detail-body .key-name")].map((element) => element.textContent),
       presetActive: [...document.querySelectorAll("#range-presets button[aria-pressed='true']")].length,
+      modelRows: document.querySelectorAll("#model-detail-body tr").length,
+      modelNames: [...document.querySelectorAll("#model-detail-body .key-name")].map((element) => element.textContent),
+      modelFoot: document.querySelector("#model-detail-foot")?.textContent || "",
     }))()`);
     expect(filtered.rows).toBe(1);
     expect(filtered.names).toEqual(["Alpha"]);
     expect(filtered.presetActive).toBe(0);
+    expect(filtered.modelRows).toBe(1);
+    expect(filtered.modelNames).toEqual(["claude-sonnet-4-5"]);
+    expect(filtered.modelFoot).toContain("合计（1 个模型）");
 
     await page.click('#range-presets button[data-preset="all"]');
     await page.waitFor("document.querySelector('#active-chips').textContent.includes('4 个活跃 Key')", { label: "all preset restored" });
+    expect(await page.evaluate("document.querySelectorAll('#model-detail-body tr').length")).toBe(3);
 
     for (const metric of ["totalTokens", "cost", "input", "output", "calls", "hitRate"]) {
       await page.click(`#rank-metrics button[data-metric="${metric}"]`);
       const pressed = await page.evaluate(`document.querySelector('#rank-metrics button[data-metric="${metric}"]').getAttribute('aria-pressed')`);
       expect(pressed).toBe("true");
-      expect(await page.evaluate("document.querySelectorAll('.bar-row').length")).toBe(4);
+      expect(await page.evaluate("document.querySelectorAll('#rank-bars .bar-row').length")).toBe(4);
     }
 
-    const firstKeyName = await page.evaluate("document.querySelector('.bar-row .bar-name-text').textContent");
-    await page.click(".bar-row");
+    for (const metric of ["cost", "totalTokens", "calls", "avgCostPerCall", "costShare", "hitRate"]) {
+      await page.click(`#model-rank-metrics button[data-metric="${metric}"]`);
+      const pressed = await page.evaluate(`document.querySelector('#model-rank-metrics button[data-metric="${metric}"]').getAttribute('aria-pressed')`);
+      expect(pressed).toBe("true");
+      expect(await page.evaluate("document.querySelectorAll('#model-rank-bars .bar-row').length")).toBe(3);
+    }
+    expect(await page.evaluate("document.querySelectorAll('#model-rank-metrics button[aria-pressed=\"true\"]').length")).toBe(1);
+    await page.click('#model-rank-metrics button[data-metric="calls"]');
+    expect(await page.evaluate("document.querySelector('#model-rank-bars .bar-row .bar-name-text').textContent")).toBe("claude-sonnet-4-5");
+    await page.click('#model-rank-metrics button[data-metric="cost"]');
+
+    await page.click('#model-detail-table thead th[data-column="cost"]');
+    const costAsc = await page.evaluate(`(() => ({
+      sort: document.querySelector('#model-detail-table thead th[data-column="cost"]').getAttribute("aria-sort"),
+      first: document.querySelector("#model-detail-body .key-name")?.textContent,
+    }))()`);
+    expect(costAsc.sort).toBe("ascending");
+    expect(costAsc.first).toBe("(未知模型)");
+    await page.click('#model-detail-table thead th[data-column="cost"]');
+    const costDesc = await page.evaluate(`(() => ({
+      sort: document.querySelector('#model-detail-table thead th[data-column="cost"]').getAttribute("aria-sort"),
+      first: document.querySelector("#model-detail-body .key-name")?.textContent,
+    }))()`);
+    expect(costDesc.sort).toBe("descending");
+    expect(costDesc.first).toBe("claude-sonnet-4-5");
+    await page.click('#model-detail-table thead th[data-column="model"]');
+    expect(await page.evaluate(`document.querySelector('#model-detail-table thead th[data-column="model"]').getAttribute("aria-sort")`)).toBe("ascending");
+    expect(await page.evaluate("document.querySelectorAll('#model-detail-body tr').length")).toBe(3);
+    await page.click('#model-detail-table thead th[data-column="cost"]');
+
+    await page.click('#rank-metrics button[data-metric="cost"]');
+    const firstKeyName = await page.evaluate("document.querySelector('#rank-bars .bar-row .bar-name-text').textContent");
+    await page.click("#rank-bars .bar-row");
     await page.waitFor("document.querySelector('.chip') !== null", { label: "selected key chip" });
     const selected = await page.evaluate(`(() => ({
       rows: document.querySelectorAll("#detail-body tr").length,
       heatRows: document.querySelectorAll("#heat-table tbody tr").length,
       diagnostics: document.querySelectorAll(".diag-card").length,
       title: document.querySelector(".diag-title")?.textContent,
+      modelRows: document.querySelectorAll("#model-detail-body tr").length,
+      modelSub: document.querySelector("#model-sub")?.textContent || "",
     }))()`);
     expect(selected.rows).toBe(1);
     expect(selected.heatRows).toBe(1);
     expect(selected.diagnostics).toBe(4);
     expect(selected.title).toBe(firstKeyName);
+    expect(selected.modelRows).toBe(1);
+    expect(selected.modelSub).toContain(`已按 Key「${firstKeyName}」过滤`);
 
     await page.click(".chip-remove");
     await page.waitFor("document.querySelector('.chip') === null", { label: "chip cleared" });
     expect(await page.evaluate("document.querySelectorAll('#detail-body tr').length")).toBe(4);
     expect(await page.evaluate("document.querySelectorAll('.diag-card').length")).toBe(6);
+    expect(await page.evaluate("document.querySelectorAll('#model-detail-body tr').length")).toBe(3);
 
     await page.click("#btn-pricing");
     await page.waitFor("document.querySelector('#pricing-drawer').hidden === false && document.querySelector('#opt-fx').value !== ''", {
@@ -560,6 +621,14 @@ e2eTest("1440x900 desktop flow: render, filter, rank, select, pricing and CSV", 
       return row && row.children[9].textContent.startsWith("$");
     })()`, { label: "USD currency switch" });
     expect(await page.evaluate("document.querySelectorAll('#currency-switch button[aria-pressed=\"true\"]')[0].dataset.currency")).toBe("usd");
+    const modelCurrency = await page.evaluate(`(() => {
+      const row = document.querySelector("#model-detail-body tr");
+      return { cost: row.children[2].textContent, avg: row.children[4].textContent, share: row.children[3].textContent };
+    })()`);
+    expect(modelCurrency.cost.startsWith("$")).toBe(true);
+    expect(modelCurrency.avg.startsWith("$")).toBe(true);
+    expect(modelCurrency.avg).toMatch(/^\$\d+\.\d{4}$/);
+    expect(modelCurrency.share).toMatch(/^\d+\.\d%$/);
 
     await browser.setDownloads(fixture.downloadDir);
     await page.click("#btn-csv");
@@ -575,7 +644,7 @@ e2eTest("1440x900 desktop flow: render, filter, rank, select, pricing and CSV", 
     expect(csv.startsWith("﻿")).toBe(true);
     expect(csv.replace(/^﻿/, "").split("\r\n")[0].split(",")).toHaveLength(11);
 
-    expect(failures.filter((entry) => entry.includes("_magpie") || entry.includes("localhost"))).toEqual([]);
+    expect(failures).toEqual([]);
   } finally {
     off();
     await page.close();
@@ -590,10 +659,14 @@ e2eTest("800x900 proxy flow: responsive layout, empty state and disconnect recov
   const host = await startFakeMagpie({ servicePort: fixture.service.port, mode: "web" });
   const page = await browser.newPage();
   const responses = [];
+  const failures = [];
   const off = browser.onEvent((method, params, sessionId) => {
     if (sessionId !== page.sessionId) return;
     if (method === "Network.responseReceived" && params.response.url.includes(host.servicePath)) {
       responses.push({ url: params.response.url, status: params.response.status });
+    }
+    if (method === "Runtime.exceptionThrown") {
+      failures.push(params.exceptionDetails?.exception?.description || params.exceptionDetails?.text || "exception");
     }
   });
   try {
@@ -605,17 +678,25 @@ e2eTest("800x900 proxy flow: responsive layout, empty state and disconnect recov
     const layout = await page.evaluate(`(() => {
       const wrap = document.querySelector("#table-wrap");
       const heat = document.querySelector("#heat-wrap");
+      const modelWrap = document.querySelector("#model-table-wrap");
       return {
         scrollWidth: document.documentElement.scrollWidth,
         innerWidth: window.innerWidth,
         tableOverflow: wrap.scrollWidth > wrap.clientWidth,
         heatOverflow: heat.scrollWidth >= heat.clientWidth,
+        modelOverflow: modelWrap.scrollWidth > modelWrap.clientWidth,
+        modelRows: document.querySelectorAll("#model-detail-body tr").length,
+        sectionOrder: [...document.querySelectorAll(".section")].map((section) => section.dataset.slot),
         kpis: document.querySelectorAll("#kpi-grid .kpi").length,
         kpiColumns: getComputedStyle(document.querySelector("#kpi-grid")).gridTemplateColumns.split(" ").length,
       };
     })()`);
     expect(layout.scrollWidth).toBeLessThanOrEqual(layout.innerWidth);
     expect(layout.tableOverflow).toBe(true);
+    expect(layout.heatOverflow).toBe(true);
+    expect(layout.modelOverflow).toBe(true);
+    expect(layout.modelRows).toBe(3);
+    expect(layout.sectionOrder).toEqual(["ranking", "table", "model-comparison", "heat", "diagnostics"]);
     expect(layout.kpis).toBe(4);
     expect(layout.kpiColumns).toBe(2);
 
@@ -658,6 +739,85 @@ e2eTest("800x900 proxy flow: responsive layout, empty state and disconnect recov
     await page.click("#state-panel .btn");
     await page.waitFor("document.body.dataset.state === 'ready'", { label: "disconnect recovered" });
     expect(await page.evaluate("document.querySelectorAll('#detail-body tr').length")).toBe(4);
+    expect(await page.evaluate("document.querySelectorAll('#model-detail-body tr').length")).toBe(3);
+    expect(failures).toEqual([]);
+  } finally {
+    off();
+    await page.close();
+    await host.close();
+    await fixture.service.close();
+    await fs.rm(fixture.root, { recursive: true, force: true }).catch(() => {});
+  }
+}, 120000);
+
+e2eTest("900x720 viewport: model comparison sits between detail table and heat with internal table scroll", async () => {
+  const fixture = await startFixture();
+  const host = await startFakeMagpie({ servicePort: fixture.service.port, mode: "desktop" });
+  const page = await browser.newPage();
+  const failures = [];
+  const off = browser.onEvent((method, params, sessionId) => {
+    if (sessionId !== page.sessionId) return;
+    if (method === "Network.responseReceived" && params.response.status >= 400) {
+      failures.push(`${params.response.status} ${params.response.url}`);
+    }
+    if (method === "Runtime.exceptionThrown") {
+      failures.push(params.exceptionDetails?.exception?.description || params.exceptionDetails?.text || "exception");
+    }
+  });
+  try {
+    await page.viewport(900, 720);
+    await page.goto(host.pageUrl);
+    await page.waitFor("document.body?.dataset.state === 'ready'", { timeout: 20000, label: "900x720 dashboard ready" });
+
+    const layout = await page.evaluate(`(() => {
+      const wrap = document.querySelector("#model-table-wrap");
+      const order = [...document.querySelectorAll(".section")].map((section) => section.dataset.slot);
+      const tableIndex = order.indexOf("table");
+      const modelIndex = order.indexOf("model-comparison");
+      const heatIndex = order.indexOf("heat");
+      return {
+        scrollWidth: document.documentElement.scrollWidth,
+        innerWidth: window.innerWidth,
+        modelOverflow: wrap.scrollWidth > wrap.clientWidth,
+        tableIndex,
+        modelIndex,
+        heatIndex,
+        headers: document.querySelectorAll("#model-detail-table thead th").length,
+        metrics: document.querySelectorAll("#model-rank-metrics button").length,
+        bars: document.querySelectorAll("#model-rank-bars .bar-row").length,
+        rows: document.querySelectorAll("#model-detail-body tr").length,
+        foot: document.querySelector("#model-detail-foot")?.textContent || "",
+        first: document.querySelector("#model-detail-body .key-name")?.textContent,
+        emptyPlaceholders: document.querySelectorAll("#model-rank-bars .placeholder, #model-detail-body .placeholder").length,
+      };
+    })()`);
+    expect(layout.scrollWidth).toBeLessThanOrEqual(layout.innerWidth);
+    expect(layout.modelOverflow).toBe(true);
+    expect(layout.modelIndex).toBe(layout.tableIndex + 1);
+    expect(layout.modelIndex).toBe(layout.heatIndex - 1);
+    expect(layout.headers).toBe(13);
+    expect(layout.metrics).toBe(6);
+    expect(layout.bars).toBe(3);
+    expect(layout.rows).toBe(3);
+    expect(layout.foot).toContain("合计（3 个模型）");
+    expect(layout.first).toBe("claude-sonnet-4-5");
+    expect(layout.emptyPlaceholders).toBe(0);
+
+    await page.click('#model-rank-metrics button[data-metric="costShare"]');
+    expect(await page.evaluate("document.querySelector('#model-rank-metrics button[data-metric=\"costShare\"]').getAttribute('aria-pressed')")).toBe("true");
+    expect(await page.evaluate("document.querySelectorAll('#model-rank-bars .bar-row').length")).toBe(3);
+
+    await page.click('#model-detail-table thead th[data-column="avgCostPerCall"]');
+    expect(await page.evaluate(`document.querySelector('#model-detail-table thead th[data-column="avgCostPerCall"]').getAttribute("aria-sort")`)).toBe("descending");
+    const avgCells = await page.evaluate(`[...document.querySelectorAll("#model-detail-body tr")].map((row) => row.children[4].textContent)`);
+    expect(avgCells.every((text) => /^¥\d+\.\d{4}$/.test(text))).toBe(true);
+
+    await page.click('#currency-switch button[data-currency="usd"]');
+    await page.waitFor(`[...document.querySelectorAll("#model-detail-body tr")].every((row) => row.children[4].textContent.startsWith("$"))`, {
+      label: "model avg cost in USD",
+    });
+    expect(await page.evaluate(`document.querySelector("#model-detail-body tr").children[2].textContent.startsWith("$")`)).toBe(true);
+    expect(failures).toEqual([]);
   } finally {
     off();
     await page.close();

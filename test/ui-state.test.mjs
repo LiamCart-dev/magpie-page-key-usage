@@ -1,12 +1,15 @@
 import { test, expect } from "bun:test";
 import {
   COLUMNS,
+  MODEL_COLUMNS,
+  MODEL_METRICS,
   apiPath,
   computePreset,
   diagnosticsForKey,
   escapeHtml,
   filterRows,
   formatCost,
+  formatCostPerCall,
   formatPercent,
   formatTokens,
   heatColumns,
@@ -14,7 +17,14 @@ import {
   isoWeekKey,
   metaRange,
   metricValue,
+  modelMetricId,
+  modelMetricText,
+  modelMetricValue,
+  modelRows,
+  modelTotals,
+  nextModelSort,
   nextSort,
+  sortModelRows,
   sortRows,
   totals,
 } from "../ui/state.mjs";
@@ -157,6 +167,102 @@ test("totals and formatting handle zero, thousands and token units", () => {
   expect(formatPercent(0.9378)).toBe("93.8%");
   expect(metricValue({ hitRate: 0.5 }, "hitRate")).toBe(0.5);
   expect(metricValue({}, "missing")).toBe(0);
+});
+
+test("six model metrics read every dimension and fall back to cost", () => {
+  expect(MODEL_METRICS.map((metric) => metric.id)).toEqual([
+    "cost",
+    "totalTokens",
+    "calls",
+    "avgCostPerCall",
+    "costShare",
+    "hitRate",
+  ]);
+  const row = { model: "m", cost: 12, totalTokens: 100, calls: 3, avgCostPerCall: 4, costShare: 0.5, hitRate: 0.25 };
+  expect(modelMetricValue(row, "cost")).toBe(12);
+  expect(modelMetricValue(row, "totalTokens")).toBe(100);
+  expect(modelMetricValue(row, "calls")).toBe(3);
+  expect(modelMetricValue(row, "avgCostPerCall")).toBe(4);
+  expect(modelMetricValue(row, "costShare")).toBe(0.5);
+  expect(modelMetricValue(row, "hitRate")).toBe(0.25);
+  expect(modelMetricId("bogus")).toBe("cost");
+  expect(modelMetricValue(row, "bogus")).toBe(12);
+  expect(modelMetricValue({}, "avgCostPerCall")).toBe(0);
+  expect(modelMetricValue({ hitRate: Number.NaN }, "hitRate")).toBe(0);
+});
+
+test("thirteen model columns sort both directions with a model tie-break", () => {
+  expect(MODEL_COLUMNS).toHaveLength(13);
+  expect(MODEL_COLUMNS.map((column) => column.id)).toEqual([
+    "model",
+    "calls",
+    "cost",
+    "costShare",
+    "avgCostPerCall",
+    "totalTokens",
+    "hitRate",
+    "input",
+    "output",
+    "cacheRead",
+    "cacheWrite5m",
+    "cacheWrite1h",
+    "errors",
+  ]);
+  const rows = [
+    { model: "alpha", calls: 2, cost: 4, costShare: 0.4, avgCostPerCall: 2, totalTokens: 20, hitRate: 0.2, input: 5, output: 4, cacheRead: 6, cacheWrite5m: 3, cacheWrite1h: 2, errors: 0 },
+    { model: "beta", calls: 4, cost: 4, costShare: 0.4, avgCostPerCall: 1, totalTokens: 40, hitRate: 0.1, input: 10, output: 8, cacheRead: 12, cacheWrite5m: 6, cacheWrite1h: 4, errors: 1 },
+    { model: "gamma", calls: 1, cost: 2, costShare: 0.2, avgCostPerCall: 2, totalTokens: 10, hitRate: 0.05, input: 2, output: 2, cacheRead: 3, cacheWrite5m: 2, cacheWrite1h: 1, errors: 0 },
+  ];
+  expect(sortModelRows(rows, { column: "cost", direction: "desc" }).map((row) => row.model)).toEqual(["alpha", "beta", "gamma"]);
+  expect(sortModelRows(rows, { column: "cost", direction: "asc" }).map((row) => row.model)).toEqual(["gamma", "alpha", "beta"]);
+  expect(sortModelRows(rows, { column: "model", direction: "asc" }).map((row) => row.model)).toEqual(["alpha", "beta", "gamma"]);
+  expect(sortModelRows(rows, { column: "model", direction: "desc" }).map((row) => row.model)).toEqual(["gamma", "beta", "alpha"]);
+  expect(nextModelSort({ column: "cost", direction: "desc" }, "model")).toEqual({ column: "model", direction: "asc" });
+  expect(nextModelSort({ column: "model", direction: "asc" }, "model")).toEqual({ column: "model", direction: "desc" });
+  expect(nextModelSort({ column: "model", direction: "asc" }, "calls")).toEqual({ column: "calls", direction: "desc" });
+  expect(nextModelSort({ column: "calls", direction: "desc" }, "cost")).toEqual({ column: "cost", direction: "desc" });
+  for (const column of MODEL_COLUMNS) {
+    expect(sortModelRows(rows, { column: column.id, direction: "desc" })).toHaveLength(3);
+    expect(sortModelRows(rows, { column: column.id, direction: "asc" })).toHaveLength(3);
+  }
+});
+
+test("model totals compute weighted hit rate and average cost per call", () => {
+  const sums = modelTotals([
+    { calls: 2, input: 100, output: 10, cacheRead: 60, cacheWrite5m: 20, cacheWrite1h: 5, totalTokens: 195, errors: 1, cost: 3, costShare: 0.6 },
+    { calls: 1, input: 50, output: 5, cacheRead: 30, cacheWrite5m: 0, cacheWrite1h: 0, totalTokens: 85, errors: 0, cost: 2, costShare: 0.4 },
+  ]);
+  expect(sums.calls).toBe(3);
+  expect(sums.cost).toBe(5);
+  expect(sums.costShare).toBeCloseTo(1, 10);
+  expect(sums.hitRate).toBeCloseTo(90 / 265, 10);
+  expect(sums.avgCostPerCall).toBeCloseTo(5 / 3, 10);
+  expect(sums.models).toBe(2);
+  expect(modelTotals([]).hitRate).toBe(0);
+  expect(modelTotals([]).avgCostPerCall).toBe(0);
+  expect(modelTotals([]).models).toBe(0);
+});
+
+test("per-call cost formats to four decimals in both currencies", () => {
+  expect(formatCostPerCall(0.0123456, "cny")).toBe("¥0.0123");
+  expect(formatCostPerCall(0.0123456, "usd")).toBe("$0.0123");
+  expect(formatCostPerCall(0, "cny")).toBe("¥0.0000");
+  expect(formatCostPerCall(Number.NaN, "usd")).toBe("$0.0000");
+  expect(modelMetricText("avgCostPerCall", 0.5, "usd")).toBe("$0.5000");
+  expect(modelMetricText("costShare", 0.3333, "cny")).toBe("33.3%");
+  expect(modelMetricText("hitRate", 0.9378, "cny")).toBe("93.8%");
+  expect(modelMetricText("calls", 12, "cny")).toBe("12 次");
+  expect(modelMetricText("totalTokens", 23000, "cny")).toBe("2.30 万");
+  expect(modelMetricText("bogus", 2.5, "usd")).toBe("$2.50");
+});
+
+test("model rows switch between the global list and the selected key list", () => {
+  const data = { models: [{ model: "a" }, { model: "b" }], keyModels: { k1: [{ model: "b" }] } };
+  expect(modelRows(data, null).map((row) => row.model)).toEqual(["a", "b"]);
+  expect(modelRows(data, "k1").map((row) => row.model)).toEqual(["b"]);
+  expect(modelRows(data, "missing")).toEqual([]);
+  expect(modelRows({}, null)).toEqual([]);
+  expect(modelRows({ keyModels: {} }, "k1")).toEqual([]);
 });
 
 test("meta range uses actual data span for the all preset", () => {

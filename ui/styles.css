@@ -526,6 +526,10 @@ th.n,
   background: var(--pane);
 }
 
+.bar-row.static {
+  cursor: default;
+}
+
 .bar-row.selected {
   outline: 1px solid var(--accent);
 }
@@ -678,6 +682,14 @@ table.data tfoot td {
 }
 
 td.key-cell {
+  max-width: 24ch;
+}
+
+#model-detail-table {
+  min-width: 1240px;
+}
+
+td.model-cell {
   max-width: 24ch;
 }
 
