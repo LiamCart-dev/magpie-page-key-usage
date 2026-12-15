@@ -257,12 +257,74 @@ test("per-call cost formats to four decimals in both currencies", () => {
 });
 
 test("model rows switch between the global list and the selected key list", () => {
-  const data = { models: [{ model: "a" }, { model: "b" }], keyModels: { k1: [{ model: "b" }] } };
+  const data = {
+    models: [{ model: "a", totalTokens: 10 }, { model: "b", totalTokens: 20 }],
+    keyModels: { k1: [{ model: "b", totalTokens: 20 }] },
+  };
   expect(modelRows(data, null).map((row) => row.model)).toEqual(["a", "b"]);
   expect(modelRows(data, "k1").map((row) => row.model)).toEqual(["b"]);
   expect(modelRows(data, "missing")).toEqual([]);
   expect(modelRows({}, null)).toEqual([]);
   expect(modelRows({ keyModels: {} }, "k1")).toEqual([]);
+});
+
+test("model rows keep only finite positive totalTokens and drop every invalid class", () => {
+  const data = {
+    models: [
+      { model: "paid", totalTokens: 1200, cost: 0.5 },
+      { model: "free", totalTokens: 800, cost: 0 },
+      { model: "zero", calls: 3, errors: 3, totalTokens: 0, cost: 0 },
+      { model: "negative", totalTokens: -5 },
+      { model: "nan", totalTokens: Number.NaN },
+      { model: "infinity", totalTokens: Number.POSITIVE_INFINITY },
+      { model: "negative-infinity", totalTokens: Number.NEGATIVE_INFINITY },
+      { model: "null", totalTokens: null },
+      { model: "undefined", totalTokens: undefined },
+      { model: "missing" },
+      { model: "string", totalTokens: "100" },
+      null,
+    ],
+    keyModels: {
+      k1: [
+        { model: "free", totalTokens: 800, cost: 0 },
+        { model: "zero", calls: 3, errors: 3, totalTokens: 0, cost: 0 },
+      ],
+    },
+  };
+  expect(modelRows(data, null).map((row) => row.model)).toEqual(["paid", "free"]);
+  expect(modelRows(data, undefined).map((row) => row.model)).toEqual(["paid", "free"]);
+  expect(modelRows(data, "k1").map((row) => row.model)).toEqual(["free"]);
+  expect(modelRows(data, "missing")).toEqual([]);
+  expect(modelRows(null, null)).toEqual([]);
+  expect(modelRows(undefined, "k1")).toEqual([]);
+  expect(modelRows(null, "k1")).toEqual([]);
+  expect(modelRows({ models: [] }, null)).toEqual([]);
+  expect(modelRows({}, null)).toEqual([]);
+  expect(modelRows({ keyModels: {} }, "k1")).toEqual([]);
+});
+
+test("model totals only aggregate retained positive-token rows", () => {
+  const rows = [
+    { model: "paid", calls: 2, input: 100, output: 10, cacheRead: 60, cacheWrite5m: 20, cacheWrite1h: 5, totalTokens: 195, errors: 1, cost: 3, costShare: 0.6 },
+    { model: "free", calls: 1, input: 50, output: 5, cacheRead: 30, cacheWrite5m: 0, cacheWrite1h: 0, totalTokens: 85, errors: 0, cost: 0, costShare: 0.4 },
+    { model: "zero", calls: 3, errors: 3, totalTokens: 0, cost: 0, costShare: 0 },
+    { model: "invalid", calls: 2, errors: 2, totalTokens: Number.NaN, cost: 5, costShare: 0 },
+  ];
+  const filtered = modelTotals(rows.filter((row) => Number.isFinite(row.totalTokens) && row.totalTokens > 0));
+  expect(filtered.calls).toBe(3);
+  expect(filtered.errors).toBe(1);
+  expect(filtered.totalTokens).toBe(280);
+  expect(filtered.cost).toBe(3);
+  expect(filtered.models).toBe(2);
+  expect(filtered.hitRate).toBeCloseTo(90 / 265, 10);
+  expect(filtered.avgCostPerCall).toBeCloseTo(1, 10);
+  const direct = modelTotals(rows);
+  expect(direct.calls).toBe(3);
+  expect(direct.errors).toBe(1);
+  expect(direct.totalTokens).toBe(280);
+  expect(direct.cost).toBe(3);
+  expect(direct.models).toBe(2);
+  expect(modelTotals([]).models).toBe(0);
 });
 
 test("meta range uses actual data span for the all preset", () => {
