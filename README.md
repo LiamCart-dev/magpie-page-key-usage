@@ -215,7 +215,7 @@ Token 定义：
 - 4 个 KPI：活跃 Key 数、区间总 Token、估算总花费、加权命中率。
 - 6 维度排行条：总 Token、估算花费、未命中新输入、输出 Token、调用次数、缓存命中率；点击排行条或明细行切换 `selectedKey`，联动过滤明细表、热力矩阵与诊断卡，chip「×」或再次点击清除。
 - 11 列可排序明细表与合计行，列与 CSV 契约一致：`key`、`calls`、`input`、`output`、`cache_read`、`cache_write_5m`、`cache_write_1h`、`total_tokens`、`hit_rate`、`cost`、`errors`。估算花费列悬浮显示 Token 与未定价调用组成。
-- 模型用量对比：位于 Key 用量明细之后、热力矩阵之前；6 维排行条（估算花费、总 Token、调用次数、平均单次成本、费用占比、缓存命中率）与 13 列可排序明细表（`model`、`calls`、`cost`、`costShare`、`avgCostPerCall`、`totalTokens`、`hitRate`、`input`、`output`、`cacheRead`、`cacheWrite5m`、`cacheWrite1h`、`errors`），默认按估算花费降序；选中 Key 时仅展示 `keyModels[key]`，副标题显示过滤范围。
+- 模型用量对比：位于 Key 用量明细之后、热力矩阵之前；6 维排行条（估算花费、总 Token、调用次数、平均单次成本、费用占比、缓存命中率）与 13 列可排序明细表（`model`、`calls`、`cost`、`costShare`、`avgCostPerCall`、`totalTokens`、`hitRate`、`input`、`output`、`cacheRead`、`cacheWrite5m`、`cacheWrite1h`、`errors`），默认按估算花费降序；选中 Key 时仅展示 `keyModels[key]`，副标题显示过滤范围。模型视图仅保留 `totalTokens` 为有限正数的模型（免费或未定价但有 Token 消耗的模型保留，零 Token、负值、缺失与非数值模型隐藏），`modelTotals` 仅汇总保留模型；过滤后无模型时排行条与明细表显示「所选筛选条件下暂无有用量的模型」，表尾为「合计（0 个模型）」。
 - 热力矩阵：区间不超过 31 天按自然日分列，超过 31 天按 `YYYY-Www` 自然周聚合。
 - 计费抽屉：汇率、匿名请求显隐、零费通道、通道倍率 JSON、自定义费率 JSON；保存同时写入 `POST /api/options` 与 `magpie.options.set`，随后重算。
 - 状态矩阵：加载占位、空区间空态、服务错误态与对应唯一 CTA；Key 名与所有动态文本使用 DOM 文本节点渲染，不使用 `innerHTML`。

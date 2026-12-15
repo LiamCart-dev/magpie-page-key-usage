@@ -84,8 +84,82 @@ function sampleRecords() {
   return { today, keys, records };
 }
 
-async function startFixture() {
-  const { today, keys, records } = sampleRecords();
+function sampleRecord(overrides) {
+  return {
+    t: `${localDay()}T12:00:00Z`,
+    provider: "anthropic",
+    model: "claude-sonnet-4-5",
+    in: 0,
+    out: 0,
+    cache_read: 0,
+    cache_write: 0,
+    cache_write_1h: 0,
+    status: 200,
+    callerKeyId: "k1",
+    callerKeyName: "Alpha",
+    session: "s-k1",
+    effort: "low",
+    ...overrides,
+  };
+}
+
+function mixedModelRecords() {
+  const today = localDay();
+  const keys = [
+    { id: "k1", name: "Alpha" },
+    { id: "k2", name: "Beta" },
+  ];
+  const records = [
+    sampleRecord({
+      t: `${today}T12:00:00Z`,
+      callerKeyId: "k2",
+      callerKeyName: "Beta",
+      session: "s-k2",
+      model: "claude-sonnet-4-5",
+      in: 600,
+      out: 200,
+      cache_read: 400,
+    }),
+    sampleRecord({
+      t: `${today}T12:01:00Z`,
+      callerKeyId: "k2",
+      callerKeyName: "Beta",
+      session: "s-k2",
+      model: "claude-sonnet-4-5",
+      in: 600,
+      out: 200,
+      cache_read: 400,
+    }),
+    sampleRecord({
+      t: `${today}T12:02:00Z`,
+      provider: "freechan",
+      model: "gpt-free",
+      in: 300,
+      out: 100,
+      cache_read: 400,
+    }),
+    sampleRecord({ t: `${today}T12:03:00Z`, model: "broken-model", status: 500 }),
+    sampleRecord({ t: `${today}T12:04:00Z`, model: "broken-model", status: 500 }),
+    sampleRecord({ t: `${today}T12:05:00Z`, model: "broken-model", status: 500 }),
+  ];
+  return { today, keys, records };
+}
+
+function allZeroTokenRecords() {
+  const today = localDay();
+  const keys = [{ id: "k1", name: "Alpha" }];
+  const records = [0, 1, 2].map((index) =>
+    sampleRecord({
+      t: `${today}T12:0${index}:00Z`,
+      model: "broken-model",
+      status: 500,
+    }),
+  );
+  return { today, keys, records };
+}
+
+async function startFixture(custom = null) {
+  const { today, keys, records } = custom || sampleRecords();
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "key-usage-e2e-"));
   const configDir = path.join(root, "config");
   const cacheDir = path.join(root, "cache");
@@ -817,6 +891,191 @@ e2eTest("900x720 viewport: model comparison sits between detail table and heat w
       label: "model avg cost in USD",
     });
     expect(await page.evaluate(`document.querySelector("#model-detail-body tr").children[2].textContent.startsWith("$")`)).toBe(true);
+    expect(failures).toEqual([]);
+  } finally {
+    off();
+    await page.close();
+    await host.close();
+    await fixture.service.close();
+    await fs.rm(fixture.root, { recursive: true, force: true }).catch(() => {});
+  }
+}, 120000);
+
+e2eTest("zero-token-model-filter: zero-token models are hidden while free token models stay", async () => {
+  const fixture = await startFixture(mixedModelRecords());
+  const host = await startFakeMagpie({ servicePort: fixture.service.port, mode: "desktop" });
+  const page = await browser.newPage();
+  const failures = [];
+  const off = browser.onEvent((method, params, sessionId) => {
+    if (sessionId !== page.sessionId) return;
+    if (method === "Network.responseReceived" && params.response.status >= 400) {
+      failures.push(`${params.response.status} ${params.response.url}`);
+    }
+    if (method === "Network.loadingFailed") failures.push(`failed ${params.errorText}`);
+    if (method === "Runtime.exceptionThrown") {
+      failures.push(`exception ${params.exceptionDetails?.exception?.description || params.exceptionDetails?.text}`);
+    }
+  });
+  try {
+    await page.viewport(1440, 900);
+    await page.goto(host.pageUrl);
+    await page.waitFor("document.body?.dataset.state === 'ready'", { timeout: 20000, label: "zero-token dashboard ready" });
+
+    const usage = await fetch(`http://127.0.0.1:${fixture.service.port}/api/usage`, {
+      headers: { "X-Magpie-Plugin-Token": fixture.service.token },
+    }).then((response) => response.json());
+    expect(usage.models).toHaveLength(3);
+    const apiByModel = Object.fromEntries(usage.models.map((model) => [model.model, model]));
+    expect(apiByModel["broken-model"]).toMatchObject({ calls: 3, errors: 3, totalTokens: 0, cost: 0 });
+    expect(apiByModel["gpt-free"].totalTokens).toBe(800);
+    expect(apiByModel["gpt-free"].cost).toBe(0);
+    expect(apiByModel["claude-sonnet-4-5"].totalTokens).toBe(2400);
+    expect(apiByModel["claude-sonnet-4-5"].cost).toBeGreaterThan(0);
+    expect(usage.keyModels.k1.map((model) => model.model)).toEqual(["broken-model", "gpt-free"]);
+
+    const snapshot = await page.evaluate(`(() => {
+      const modelRows = [...document.querySelectorAll("#model-detail-body tr")];
+      const freeRow = modelRows.find((row) => row.querySelector(".key-name")?.textContent === "gpt-free");
+      const footCells = [...document.querySelectorAll("#model-detail-foot td")].map((cell) => cell.textContent);
+      const detailRows = [...document.querySelectorAll("#detail-body tr")].map((row) => ({
+        name: row.querySelector(".key-name")?.textContent,
+        calls: row.children[1]?.textContent,
+        errors: row.children[10]?.textContent,
+      }));
+      return {
+        modelBars: [...document.querySelectorAll("#model-rank-bars .bar-row .bar-name-text")].map((element) => element.textContent),
+        modelNames: modelRows.map((row) => row.querySelector(".key-name")?.textContent),
+        modelHeaders: document.querySelectorAll("#model-detail-table thead th").length,
+        modelFoot: document.querySelector("#model-detail-foot")?.textContent || "",
+        footCells,
+        modelSub: document.querySelector("#model-sub")?.textContent || "",
+        freeCost: freeRow?.children[2]?.textContent,
+        freeTokens: freeRow?.children[5]?.textContent,
+        freeCalls: freeRow?.children[1]?.textContent,
+        kpiText: document.querySelector("#kpi-grid")?.textContent || "",
+        detailRows,
+      };
+    })()`);
+    expect(snapshot.modelHeaders).toBe(13);
+    expect(snapshot.modelBars).toEqual(["claude-sonnet-4-5", "gpt-free"]);
+    expect(snapshot.modelNames).toEqual(["claude-sonnet-4-5", "gpt-free"]);
+    expect(snapshot.modelFoot).toContain("合计（2 个模型）");
+    expect(snapshot.footCells[1]).toBe("3");
+    expect(snapshot.footCells[12]).toBe("0");
+    expect(snapshot.modelSub).toContain("区间内全部 2 个模型");
+    expect(snapshot.freeCost).toBe("¥0.00");
+    expect(snapshot.freeTokens).toBe("800");
+    expect(snapshot.freeCalls).toBe("1");
+    expect(snapshot.kpiText).toContain("调用 6 次 · 错误 3 次");
+    expect(snapshot.detailRows).toEqual([
+      { name: "Beta", calls: "2", errors: "0" },
+      { name: "Alpha", calls: "4", errors: "3" },
+    ]);
+
+    await page.evaluate(`document.querySelector('#rank-bars .bar-row[data-key="k1"]').click()`);
+    await page.waitFor("document.querySelector('.chip') !== null", { label: "selected zero-token key" });
+    const selected = await page.evaluate(`(() => ({
+      modelBars: [...document.querySelectorAll("#model-rank-bars .bar-row .bar-name-text")].map((element) => element.textContent),
+      modelNames: [...document.querySelectorAll("#model-detail-body .key-name")].map((element) => element.textContent),
+      modelFoot: document.querySelector("#model-detail-foot")?.textContent || "",
+      footCells: [...document.querySelectorAll("#model-detail-foot td")].map((cell) => cell.textContent),
+      modelSub: document.querySelector("#model-sub")?.textContent || "",
+    }))()`);
+    expect(selected.modelBars).toEqual(["gpt-free"]);
+    expect(selected.modelNames).toEqual(["gpt-free"]);
+    expect(selected.modelFoot).toContain("合计（1 个模型）");
+    expect(selected.footCells[1]).toBe("1");
+    expect(selected.footCells[12]).toBe("0");
+    expect(selected.modelSub).toContain("已按 Key「Alpha」过滤");
+
+    await page.click(".chip-remove");
+    await page.waitFor("document.querySelector('.chip') === null", { label: "cleared zero-token key filter" });
+    expect(await page.evaluate("[...document.querySelectorAll('#model-rank-bars .bar-row .bar-name-text')].map((element) => element.textContent)")).toEqual([
+      "claude-sonnet-4-5",
+      "gpt-free",
+    ]);
+    expect(await page.evaluate("document.querySelector('#model-sub')?.textContent || ''")).toContain("区间内全部 2 个模型");
+    expect(failures).toEqual([]);
+  } finally {
+    off();
+    await page.close();
+    await host.close();
+    await fixture.service.close();
+    await fs.rm(fixture.root, { recursive: true, force: true }).catch(() => {});
+  }
+}, 120000);
+
+e2eTest("all-zero-token-empty-state: all zero-token models show the dedicated empty state", async () => {
+  const fixture = await startFixture(allZeroTokenRecords());
+  const host = await startFakeMagpie({ servicePort: fixture.service.port, mode: "desktop" });
+  const page = await browser.newPage();
+  const failures = [];
+  const off = browser.onEvent((method, params, sessionId) => {
+    if (sessionId !== page.sessionId) return;
+    if (method === "Network.responseReceived" && params.response.status >= 400) {
+      failures.push(`${params.response.status} ${params.response.url}`);
+    }
+    if (method === "Network.loadingFailed") failures.push(`failed ${params.errorText}`);
+    if (method === "Runtime.exceptionThrown") {
+      failures.push(`exception ${params.exceptionDetails?.exception?.description || params.exceptionDetails?.text}`);
+    }
+  });
+  try {
+    await page.viewport(1440, 900);
+    await page.goto(host.pageUrl);
+    await page.waitFor("document.body?.dataset.state === 'ready'", { timeout: 20000, label: "all-zero-token dashboard ready" });
+
+    const usage = await fetch(`http://127.0.0.1:${fixture.service.port}/api/usage`, {
+      headers: { "X-Magpie-Plugin-Token": fixture.service.token },
+    }).then((response) => response.json());
+    expect(usage.models).toHaveLength(1);
+    expect(usage.models[0]).toMatchObject({ model: "broken-model", calls: 3, errors: 3, totalTokens: 0 });
+    expect(usage.keyModels.k1).toHaveLength(1);
+    expect(usage.keyModels.k1[0]).toMatchObject({ model: "broken-model", totalTokens: 0 });
+
+    const emptyText = "所选筛选条件下暂无有用量的模型";
+    const snapshot = await page.evaluate(`(() => {
+      const barPlaceholders = [...document.querySelectorAll("#model-rank-bars .placeholder")];
+      const bodyPlaceholders = [...document.querySelectorAll("#model-detail-body .placeholder")];
+      return {
+        bars: document.querySelectorAll("#model-rank-bars .bar-row").length,
+        rows: document.querySelectorAll("#model-detail-body tr").length,
+        barText: barPlaceholders.map((element) => element.textContent),
+        bodyText: bodyPlaceholders.map((element) => element.textContent),
+        barIsPlainText: barPlaceholders.every((element) => element.children.length === 0),
+        bodyIsPlainText: bodyPlaceholders.every((element) => element.children.length === 0),
+        modelFoot: document.querySelector("#model-detail-foot")?.textContent || "",
+        footCells: [...document.querySelectorAll("#model-detail-foot td")].map((cell) => cell.textContent),
+        modelSub: document.querySelector("#model-sub")?.textContent || "",
+        kpiText: document.querySelector("#kpi-grid")?.textContent || "",
+        detailRows: document.querySelectorAll("#detail-body tr").length,
+      };
+    })()`);
+    expect(snapshot.bars).toBe(0);
+    expect(snapshot.rows).toBe(1);
+    expect(snapshot.barText).toEqual([emptyText]);
+    expect(snapshot.bodyText).toEqual([emptyText]);
+    expect(snapshot.barIsPlainText).toBe(true);
+    expect(snapshot.bodyIsPlainText).toBe(true);
+    expect(snapshot.modelFoot).toContain("合计（0 个模型）");
+    expect(snapshot.footCells[1]).toBe("0");
+    expect(snapshot.footCells[12]).toBe("0");
+    expect(snapshot.modelSub).toContain("区间内全部 0 个模型 ·");
+    expect(snapshot.kpiText).toContain("调用 3 次 · 错误 3 次");
+    expect(snapshot.detailRows).toBe(1);
+
+    await page.evaluate(`document.querySelector('#rank-bars .bar-row[data-key="k1"]').click()`);
+    await page.waitFor("document.querySelector('.chip') !== null", { label: "selected all-zero key" });
+    const selected = await page.evaluate(`(() => ({
+      barText: [...document.querySelectorAll("#model-rank-bars .placeholder")].map((element) => element.textContent),
+      bodyText: [...document.querySelectorAll("#model-detail-body .placeholder")].map((element) => element.textContent),
+      modelFoot: document.querySelector("#model-detail-foot")?.textContent || "",
+      modelSub: document.querySelector("#model-sub")?.textContent || "",
+    }))()`);
+    expect(selected.barText).toEqual([emptyText]);
+    expect(selected.bodyText).toEqual([emptyText]);
+    expect(selected.modelFoot).toContain("合计（0 个模型）");
+    expect(selected.modelSub).toContain("已按 Key「Alpha」过滤");
     expect(failures).toEqual([]);
   } finally {
     off();

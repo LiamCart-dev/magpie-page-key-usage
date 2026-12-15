@@ -235,12 +235,14 @@ export function modelMetricValue(row, metricId) {
   return Number.isFinite(value) ? value : 0;
 }
 
+function hasPositiveTokens(row) {
+  const value = row?.totalTokens;
+  return typeof value === "number" && Number.isFinite(value) && value > 0;
+}
+
 export function modelRows(data, selectedKey) {
-  if (selectedKey) {
-    const rows = data?.keyModels?.[selectedKey];
-    return Array.isArray(rows) ? [...rows] : [];
-  }
-  return Array.isArray(data?.models) ? [...data.models] : [];
+  const rows = selectedKey ? data?.keyModels?.[selectedKey] : data?.models;
+  return Array.isArray(rows) ? rows.filter((row) => hasPositiveTokens(row)) : [];
 }
 
 export function sortModelRows(rows, sort) {
@@ -265,6 +267,7 @@ export function nextModelSort(sort, columnId) {
 }
 
 export function modelTotals(rows) {
+  const retained = (rows || []).filter((row) => hasPositiveTokens(row));
   const sum = {
     calls: 0,
     input: 0,
@@ -277,7 +280,7 @@ export function modelTotals(rows) {
     cost: 0,
     costShare: 0,
   };
-  for (const row of rows || []) {
+  for (const row of retained) {
     for (const key of Object.keys(sum)) {
       const value = row?.[key];
       sum[key] += Number.isFinite(value) ? value : 0;
@@ -288,7 +291,7 @@ export function modelTotals(rows) {
     ...sum,
     hitRate: denominator > 0 ? sum.cacheRead / denominator : 0,
     avgCostPerCall: sum.calls > 0 ? sum.cost / sum.calls : 0,
-    models: (rows || []).length,
+    models: retained.length,
   };
 }
 

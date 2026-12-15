@@ -478,7 +478,7 @@ function renderModelBars(rows) {
   const bars = byId("model-rank-bars");
   clear(bars);
   if (!rows.length) {
-    bars.append(node("div", "placeholder", "所选筛选条件下暂无模型记录"));
+    bars.append(node("div", "placeholder", "所选筛选条件下暂无有用量的模型"));
     return;
   }
   const metric = state.modelMetric;
@@ -532,7 +532,7 @@ function renderModelTable(rows) {
   clear(body);
   if (!sorted.length) {
     const row = node("tr");
-    const cell = node("td", "placeholder", "所选筛选条件下暂无模型记录");
+    const cell = node("td", "placeholder", "所选筛选条件下暂无有用量的模型");
     cell.colSpan = 13;
     row.append(cell);
     body.append(row);
