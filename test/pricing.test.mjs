@@ -80,7 +80,7 @@ test("model names normalize across provider prefixes, separators, dates and rele
   expect(catalogRate("not-a-model")).toBeNull();
 });
 
-test("models.json loads dynamically, prices normalized names and prefers first-party providers", async () => {
+test("models.json loads dynamically, prices normalized names and matches provider entries exactly", async () => {
   const root = await cacheDir({
     "models.json": {
       relay: {
@@ -126,8 +126,8 @@ test("models.json loads dynamically, prices normalized names and prefers first-p
     ["moonshotai", "kimi-k3.1-pro", 2],
     ["anthropic", "claude-sonnet-4-6", 3],
     ["openai", "gpt-6.2-astra", 8],
-    ["relay", "deepseek-v4.1-flash", 0.15],
-    ["openrouter", "deepseek/deepseek-v4.1-flash", 0.15],
+    ["relay", "deepseek-v4.1-flash", 9],
+    ["openrouter", "deepseek/deepseek-v4.1-flash", 0.5],
   ];
   for (const [provider, model, inputPer1M] of cases) {
     const priced = pricer.price(row({ provider, model, input: 1e6 }));
@@ -297,4 +297,39 @@ test("usdCny resolution prefers explicit positive values, then fxrate, then 7.3"
   expect(configured.price(row({ model: "claude-sonnet-4-5", input })).cost).toBeCloseTo(3 * 7.5, 10);
   expect(automatic.price(row({ model: "claude-sonnet-4-5", input })).cost).toBeCloseTo(3 * 6.688, 10);
   expect(missing.price(row({ model: "claude-sonnet-4-5", input })).cost).toBeCloseTo(3 * 7.3, 10);
+});
+
+test("provider exact index and servedModel take precedence over other providers' catalog entries", async () => {
+  const root = await cacheDir({
+    "models/224.json": {
+      models: [
+        {
+          ID: "deepseek-v4.1-flash-1214",
+          Provider: "",
+          Price: { input: 0.15, output: 0.6, cache_read: 0.003, cache_write: 0 },
+        },
+      ],
+    },
+    "models.json": {
+      alibaba: {
+        models: {
+          "deepseek-v4.1-flash-1214": { cost: { input: 0.3, output: 1.2, cache_read: 0.006 } },
+        },
+      },
+    },
+  });
+  const catalog = loaderFor(root);
+  const pricer = createPricer(options(), catalog);
+  const servedRow = row({
+    provider: "224",
+    model: "auto/deepseek-v4.1-flash",
+    servedModel: "deepseek-v4.1-flash-1214",
+    input: 1e6,
+  });
+  expect(pricer.price(servedRow).unpricedCalls).toBe(0);
+  expect(pricer.price(servedRow).cost).toBeCloseTo(0.15, 10);
+  expect(catalog.rateFor(servedRow).inputPer1M).toBe(0.15);
+  expect(pricer.price(row({ provider: "224", model: "deepseek-v4.1-flash-1214", input: 1e6 })).cost).toBeCloseTo(0.15, 10);
+  expect(pricer.price(row({ provider: "alibaba", model: "deepseek-v4.1-flash-1214", input: 1e6 })).cost).toBeCloseTo(0.3, 10);
+  expect(pricer.price(row({ provider: "unknown", model: "auto/deepseek-v4.1-flash", servedModel: "deepseek-v4.1-flash-1214", input: 1e6 })).cost).toBeCloseTo(0.15, 10);
 });

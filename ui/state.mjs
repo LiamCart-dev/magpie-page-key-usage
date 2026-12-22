@@ -216,6 +216,7 @@ export function totals(rows) {
     cacheWrite5m: 0,
     cacheWrite1h: 0,
     totalTokens: 0,
+    totalTokensWithCache: 0,
     errors: 0,
     cost: 0,
   };
@@ -276,6 +277,7 @@ export function modelTotals(rows) {
     cacheWrite5m: 0,
     cacheWrite1h: 0,
     totalTokens: 0,
+    totalTokensWithCache: 0,
     errors: 0,
     cost: 0,
     costShare: 0,

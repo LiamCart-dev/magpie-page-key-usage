@@ -1,5 +1,6 @@
 import { test, expect } from "bun:test";
 import fs from "node:fs/promises";
+import { gzipSync } from "node:zlib";
 import os from "node:os";
 import path from "node:path";
 import { UsageIndex } from "../lib/indexer.mjs";
@@ -159,8 +160,121 @@ test("index cache persists metadata for the next process", async () => {
   const restarted = new UsageIndex({ configDir, cacheDir });
   await restarted.scan();
   const meta = restarted.cacheMeta();
-  expect(meta.version).toBe(1);
+  expect(meta.version).toBe(2);
   expect(meta.sourcePath).toBe(source);
   expect(meta.byteOffset).toBe(Buffer.byteLength(await fs.readFile(source)));
   expect(totals(restarted.bucketsInRange(...ALL_TIME)).input).toBe(123);
+});
+
+async function writeArchive(configDir, name, lines) {
+  const dir = path.join(configDir, "usage-archive");
+  await fs.mkdir(dir, { recursive: true });
+  const file = path.join(dir, name);
+  await fs.writeFile(file, gzipSync(Buffer.from(lines.join("\n") + (lines.length ? "\n" : ""), "utf8")));
+  return file;
+}
+
+test("archive logs merge with usage.jsonl, filter non-model events and expose cache reuse", async () => {
+  const { index, configDir, cacheDir, source } = await tempUsageIndex();
+  await writeArchive(configDir, "usage-000001.jsonl.gz", [
+    record({ t: "2025-01-01T00:10:00Z", in: 100, cache_read: 50, served: "claude-sonnet-4-5-20250929" }),
+    record({ t: "2025-01-01T00:12:00Z", in: 999, source: "probe" }),
+    record({ t: "2025-01-01T00:12:30Z", in: 888, source: "search" }),
+    record({ t: "2025-01-01T00:13:00Z", in: 777, kind: "model_list" }),
+    record({ t: "2025-01-01T00:14:00Z", in: 666, rejected: true }),
+    record({ t: "2025-01-01T00:15:00Z", in: 555, status: 502, handed_on: true }),
+    record({ t: "2025-01-01T00:16:00Z", in: 444, status: 499 }),
+    record({ t: "2025-01-01T00:17:00Z", in: 50, status: 401 }),
+    "{\"broken\":",
+  ]);
+  await fs.writeFile(
+    source,
+    `${record({ t: "2025-01-01T00:10:00Z", in: 10, served: "claude-sonnet-4-5-20250929" })}\n`,
+  );
+
+  const stats = await index.scan();
+  expect(stats.records).toBe(1);
+  expect(stats.bytesRead).toBe(Buffer.byteLength(await fs.readFile(source)));
+  expect(stats.archives).toMatchObject({ files: 1, failed: 0, records: 2, skipped: 1, decompressed: 1 });
+  const sum = totals(index.bucketsInRange(...ALL_TIME));
+  expect(sum.calls).toBe(3);
+  expect(sum.input).toBe(160);
+  expect(sum.output).toBe(30);
+  const rows = index.bucketsInRange(...ALL_TIME).flatMap(([, bucket]) => Object.values(bucket));
+  expect(rows).toHaveLength(2);
+  expect(rows.find((row) => row.servedModel === "claude-sonnet-4-5-20250929")).toMatchObject({
+    calls: 2,
+    input: 110,
+    errors: 0,
+  });
+  expect(rows.find((row) => row.servedModel === "")).toMatchObject({ calls: 1, input: 50, errors: 1 });
+
+  const second = await index.scan();
+  expect(second.rebuilt).toBe(false);
+  expect(second.archives.decompressed).toBe(0);
+  expect(second.archives.records).toBe(2);
+  expect(totals(index.bucketsInRange(...ALL_TIME)).calls).toBe(3);
+
+  const restarted = new UsageIndex({ configDir, cacheDir });
+  await restarted.scan();
+  expect(restarted.lastScan.archives.decompressed).toBe(0);
+  expect(totals(restarted.bucketsInRange(...ALL_TIME)).calls).toBe(3);
+});
+
+test("a rotated active log keeps archived history and skips a corrupt archive file", async () => {
+  const { index, configDir, source } = await tempUsageIndex();
+  await writeArchive(configDir, "usage-000001.jsonl.gz", [record({ t: "2024-12-31T23:50:00Z", in: 1000 })]);
+  const dir = path.join(configDir, "usage-archive");
+  await fs.writeFile(path.join(dir, "usage-000002.jsonl.gz"), "not a gzip stream");
+  await fs.writeFile(source, `${record({ t: "2025-01-02T00:10:00Z", in: 5 })}\n`);
+  await index.scan();
+
+  const replacement = path.join(configDir, "usage-rotated.jsonl");
+  await fs.writeFile(replacement, `${record({ t: "2025-01-03T00:10:00Z", in: 7 })}\n`);
+  await fs.rename(replacement, source);
+  const stats = await index.scan();
+  expect(stats.rebuilt).toBe(true);
+  expect(stats.archives.files).toBe(1);
+  expect(stats.archives.failed).toBe(1);
+  const sum = totals(index.bucketsInRange(...ALL_TIME));
+  expect(sum.calls).toBe(2);
+  expect(sum.input).toBe(1007);
+});
+
+test("non-2xx errors exclude zero status and ignored events", async () => {
+  const { index, source } = await tempUsageIndex();
+  await fs.writeFile(
+    source,
+    [
+      record({ t: "2025-01-01T00:10:00Z", status: 0 }),
+      record({ t: "2025-01-01T00:11:00Z", status: 200 }),
+      record({ t: "2025-01-01T00:12:00Z", status: 302 }),
+      record({ t: "2025-01-01T00:13:00Z", status: 401 }),
+      record({ t: "2025-01-01T00:14:00Z", status: 499 }),
+    ].join("\n") + "\n",
+  );
+  await index.scan();
+  const rows = index.bucketsInRange(...ALL_TIME).flatMap(([, bucket]) => Object.values(bucket));
+  expect(rows).toHaveLength(1);
+  expect(rows[0].calls).toBe(4);
+  expect(rows[0].errors).toBe(2);
+});
+
+test("version 1 index cache is rebuilt as version 2", async () => {
+  const { index, cacheDir, source } = await tempUsageIndex();
+  await fs.mkdir(cacheDir, { recursive: true });
+  await fs.writeFile(
+    path.join(cacheDir, "usage-index.json"),
+    JSON.stringify({
+      version: 1,
+      meta: { sourcePath: source, inode: 0, fileSize: 0, byteOffset: 0, updatedAt: "2025-01-01T00:00:00.000Z" },
+      skippedLines: 0,
+      buckets: {},
+    }),
+  );
+  await fs.writeFile(source, `${record({ in: 31 })}\n`);
+  const stats = await index.scan();
+  expect(stats.rebuilt).toBe(true);
+  expect(index.cacheMeta().version).toBe(2);
+  expect(totals(index.bucketsInRange(...ALL_TIME)).input).toBe(31);
 });

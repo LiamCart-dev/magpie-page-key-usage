@@ -252,7 +252,7 @@ th.n,
 .btn.primary {
   background: var(--accent);
   border-color: var(--accent);
-  color: #fff;
+  color: var(--card);
 }
 
 :focus-visible {
@@ -564,7 +564,7 @@ th.n,
 
 .rank-badge.top {
   background: var(--accent);
-  color: #fff;
+  color: var(--card);
 }
 
 .track {
@@ -582,7 +582,7 @@ th.n,
 }
 
 .fill.alt {
-  background: #e07a2f;
+  background: var(--warn);
 }
 
 .fill.good {
@@ -769,13 +769,13 @@ tr.selected td.name {
 }
 
 .h3 {
-  background: color-mix(in srgb, var(--chart) 62%, transparent);
-  color: #fff;
+  background: color-mix(in srgb, var(--chart) 50%, var(--card));
+  color: var(--fg);
 }
 
 .h4 {
   background: var(--chart);
-  color: #fff;
+  color: var(--card);
   font-weight: 600;
 }
 
@@ -862,6 +862,12 @@ tr.selected td.name {
   font-size: 12px;
 }
 
+.field-hint {
+  color: var(--muted-fg);
+  font-size: 11px;
+  line-height: 1.35;
+}
+
 .tip {
   position: fixed;
   z-index: 99;
@@ -900,7 +906,7 @@ tr.selected td.name {
   color: var(--muted-fg);
 }
 
-@media (max-width: 960px) {
+@media (max-width: 1080px) {
   .app {
     padding: 16px 16px 36px;
   }
@@ -922,7 +928,7 @@ tr.selected td.name {
   }
 }
 
-@media (max-width: 560px) {
+@media (max-width: 640px) {
   .kpis {
     grid-template-columns: minmax(0, 1fr);
   }
