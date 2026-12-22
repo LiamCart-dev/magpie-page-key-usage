@@ -153,11 +153,12 @@ test("key names are escaped for HTML and attribute contexts", () => {
 
 test("totals and formatting handle zero, thousands and token units", () => {
   const sums = totals([
-    { calls: 2, input: 100, output: 20, cacheRead: 60, cacheWrite5m: 10, cacheWrite1h: 5, totalTokens: 195, errors: 1, cost: 1.25 },
-    { calls: 3, input: 50, output: 5, cacheRead: 30, cacheWrite5m: 0, cacheWrite1h: 0, totalTokens: 85, errors: 0, cost: 0.75 },
+    { calls: 2, input: 100, output: 20, cacheRead: 60, cacheWrite5m: 10, cacheWrite1h: 5, totalTokens: 120, totalTokensWithCache: 195, errors: 1, cost: 1.25 },
+    { calls: 3, input: 50, output: 5, cacheRead: 30, cacheWrite5m: 0, cacheWrite1h: 0, totalTokens: 55, totalTokensWithCache: 85, errors: 0, cost: 0.75 },
   ]);
   expect(sums.calls).toBe(5);
-  expect(sums.totalTokens).toBe(280);
+  expect(sums.totalTokens).toBe(175);
+  expect(sums.totalTokensWithCache).toBe(280);
   expect(sums.cost).toBe(2);
   expect(sums.hitRate).toBeCloseTo(90 / 255, 10);
   expect(formatTokens(150000000)).toBe("1.50 亿");
@@ -229,11 +230,13 @@ test("thirteen model columns sort both directions with a model tie-break", () =>
 
 test("model totals compute weighted hit rate and average cost per call", () => {
   const sums = modelTotals([
-    { calls: 2, input: 100, output: 10, cacheRead: 60, cacheWrite5m: 20, cacheWrite1h: 5, totalTokens: 195, errors: 1, cost: 3, costShare: 0.6 },
-    { calls: 1, input: 50, output: 5, cacheRead: 30, cacheWrite5m: 0, cacheWrite1h: 0, totalTokens: 85, errors: 0, cost: 2, costShare: 0.4 },
+    { calls: 2, input: 100, output: 10, cacheRead: 60, cacheWrite5m: 20, cacheWrite1h: 5, totalTokens: 110, totalTokensWithCache: 195, errors: 1, cost: 3, costShare: 0.6 },
+    { calls: 1, input: 50, output: 5, cacheRead: 30, cacheWrite5m: 0, cacheWrite1h: 0, totalTokens: 55, totalTokensWithCache: 85, errors: 0, cost: 2, costShare: 0.4 },
   ]);
   expect(sums.calls).toBe(3);
   expect(sums.cost).toBe(5);
+  expect(sums.totalTokens).toBe(165);
+  expect(sums.totalTokensWithCache).toBe(280);
   expect(sums.costShare).toBeCloseTo(1, 10);
   expect(sums.hitRate).toBeCloseTo(90 / 265, 10);
   expect(sums.avgCostPerCall).toBeCloseTo(5 / 3, 10);

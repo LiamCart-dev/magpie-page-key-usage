@@ -54,7 +54,7 @@
       "port": 3496,
       "currency": "cny",
       "usdCny": 0,
-      "includeAnonymous": false,
+      "includeAnonymous": true,
       "pricing": {
         "source": "magpie-catalog",
         "zeroCostProviders": [],

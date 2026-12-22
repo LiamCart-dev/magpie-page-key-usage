@@ -36,8 +36,10 @@ const state = {
   from: "",
   to: "",
   currency: "cny",
-  usdCny: 7.3,
-  includeAnonymous: false,
+  usdCny: 0,
+  effectiveUsdCny: 0,
+  usdCnySource: "",
+  includeAnonymous: true,
   metric: "totalTokens",
   sort: { column: "totalTokens", direction: "desc" },
   modelMetric: "cost",
@@ -134,12 +136,46 @@ async function request(path, options = {}) {
 
 function effectiveOptions(options) {
   if (!options) return;
-  if (Number.isFinite(options.usdCny) && options.usdCny > 0) state.usdCny = options.usdCny;
+  if (Number.isFinite(options.usdCny) && options.usdCny >= 0) state.usdCny = options.usdCny;
+  if (Number.isFinite(options.effectiveUsdCny) && options.effectiveUsdCny > 0) {
+    state.effectiveUsdCny = options.effectiveUsdCny;
+  }
+  if (typeof options.usdCnySource === "string" && options.usdCnySource) {
+    state.usdCnySource = options.usdCnySource;
+  }
   if (options.includeAnonymous === true || options.includeAnonymous === false) {
     state.includeAnonymous = options.includeAnonymous;
   }
   if (options.currency === "cny" || options.currency === "usd") state.currency = options.currency;
   syncCurrencyUi();
+  syncAnonymousUi();
+  syncFxHint();
+}
+
+function syncAnonymousUi() {
+  for (const button of qsa("#anon-switch button")) {
+    const selected = button.dataset.anon === (state.includeAnonymous ? "show" : "hide");
+    button.setAttribute("aria-pressed", selected ? "true" : "false");
+  }
+  const select = byId("opt-anon");
+  if (select) select.value = state.includeAnonymous ? "show" : "hide";
+}
+
+function fxSourceLabel(source) {
+  if (source === "option") return "手动配置";
+  if (source === "magpie-fxrate") return "跟随 Magpie 实时汇率";
+  if (source === "fallback") return "默认兜底汇率";
+  return "跟随 Magpie 实时汇率";
+}
+
+function syncFxHint() {
+  const hint = byId("opt-fx-hint");
+  if (!hint) return;
+  if (Number.isFinite(state.effectiveUsdCny) && state.effectiveUsdCny > 0) {
+    hint.textContent = `当前生效汇率 ${state.effectiveUsdCny}（${fxSourceLabel(state.usdCnySource)}）`;
+  } else {
+    hint.textContent = "";
+  }
 }
 
 function syncCurrencyUi() {
@@ -259,9 +295,16 @@ function renderMeta(data) {
   const index = node("span");
   const fileSize = Number(data.source?.meta?.fileSize || 0);
   const byteOffset = Number(data.source?.meta?.byteOffset || 0);
+  const archives = data.source?.archives || {};
+  const archiveFiles = Number(archives.files || 0);
+  const archiveBytes = Number(archives.bytes || 0);
   index.append(
     "索引 ",
-    node("b", "", `已解析 ${formatNumber(byteOffset)} / ${formatNumber(fileSize)} 字节 · ${data.source?.rebuilt ? "全量重建" : "增量读取"}`),
+    node(
+      "b",
+      "",
+      `已解析 ${formatNumber(byteOffset)} / ${formatNumber(fileSize)} 字节 · 归档 ${formatNumber(archiveFiles)} 个（${formatNumber(archiveBytes)} 字节） · ${data.source?.rebuilt ? "全量重建" : "增量读取"}`,
+    ),
   );
   meta.append(span, activeDays, source, index);
 }
@@ -288,10 +331,12 @@ function renderSubbar(data) {
     chips.append(summary);
   }
   const status = byId("index-status");
-  const skipped = Number(data.source?.skippedLines || 0);
+  const skipped = Number(data.source?.skipped || 0) + Number(data.source?.archives?.skipped || 0);
+  const archiveFiles = Number(data.source?.archives?.files || 0);
+  const archiveRecords = Number(data.source?.archives?.records || 0);
   const fileSize = Number(data.source?.meta?.fileSize || 0);
   const byteOffset = Number(data.source?.meta?.byteOffset || 0);
-  status.textContent = `本地增量索引：已解析 ${formatNumber(byteOffset)} / ${formatNumber(fileSize)} 字节 · 本次读取 ${formatNumber(data.source?.records || 0)} 条${skipped ? ` · 跳过 ${skipped} 行` : ""}`;
+  status.textContent = `本地增量索引：已解析 ${formatNumber(byteOffset)} / ${formatNumber(fileSize)} 字节 · 归档 ${formatNumber(archiveFiles)} 个（${formatNumber(archiveRecords)} 条） · 本次读取 ${formatNumber(data.source?.records || 0)} 条${skipped ? ` · 跳过 ${skipped} 行` : ""}`;
 }
 
 function kpiCard(label, value, unit, sub) {
@@ -311,7 +356,12 @@ function renderKpis(data) {
   const costText = formatCost(k.cost, state.currency).replace(/^[¥$]/, "");
   kpis.append(
     kpiCard("活跃 Key 数", formatNumber(k.activeKeys), "个", `覆盖 ${k.activeDays || 0} 个有记录日期`),
-    kpiCard("区间总 Token", tokenParts[0], tokenParts[1] || "", `输入 ${formatTokens(k.input)} · 输出 ${formatTokens(k.output)}`),
+    kpiCard(
+      "区间总 Token",
+      tokenParts[0],
+      tokenParts[1] || "",
+      `输入 ${formatTokens(k.input)} · 输出 ${formatTokens(k.output)} · 含缓存总计 ${formatTokens(k.totalTokensWithCache)}`,
+    ),
     kpiCard(`估算总花费（${state.currency === "usd" ? "USD" : "CNY"}）`, costText, state.currency === "usd" ? "USD" : "元", k.unpricedCalls ? `未定价调用 ${formatNumber(k.unpricedCalls)} 次` : "按 Magpie 目录价估算"),
     kpiCard("加权命中率", formatPercent(k.hitRate), "", `调用 ${formatNumber(k.calls)} 次 · 错误 ${formatNumber(k.errors)} 次`),
   );
@@ -388,6 +438,7 @@ function costTooltip(row) {
     `缓存写 5m ${formatNumber(row.cacheWrite5m)} Token`,
     `缓存写 1h ${formatNumber(row.cacheWrite1h)} Token`,
     `总 ${formatNumber(row.totalTokens)} Token`,
+    `含缓存总计 ${formatNumber(row.totalTokensWithCache ?? row.totalTokens + row.cacheRead + row.cacheWrite)} Token`,
     `未定价调用 ${formatNumber(row.unpricedCalls)} 次`,
   ].join(" · ");
 }
@@ -418,6 +469,11 @@ function renderTable(data) {
     const keyName = node("span", "key-name", item.keyName);
     setTip(keyName, item.keyName);
     keyCell.append(keyName);
+    const tokenCell = node("td", "n strong", formatNumber(item.totalTokens));
+    setTip(
+      tokenCell,
+      `总 Token ${formatNumber(item.totalTokens)}（含缓存总计 ${formatNumber(item.totalTokensWithCache ?? item.totalTokens + item.cacheRead + item.cacheWrite)}）`,
+    );
     row.append(
       keyCell,
       node("td", "n", formatNumber(item.calls)),
@@ -426,7 +482,7 @@ function renderTable(data) {
       node("td", "n", formatNumber(item.cacheRead)),
       node("td", "n", formatNumber(item.cacheWrite5m)),
       node("td", "n", formatNumber(item.cacheWrite1h)),
-      node("td", "n strong", formatNumber(item.totalTokens)),
+      tokenCell,
       node("td", "n", formatPercent(item.hitRate)),
       node("td", "n strong", formatCost(item.cost, state.currency)),
       node("td", "n", formatNumber(item.errors)),
@@ -550,6 +606,12 @@ function renderModelTable(rows) {
         cell.classList.add("strong");
         setTip(cell, costTooltip(item));
       }
+      if (column.id === "totalTokens") {
+        setTip(
+          cell,
+          `总 Token ${formatNumber(item.totalTokens)}（含缓存总计 ${formatNumber(item.totalTokensWithCache ?? item.totalTokens + item.cacheRead + item.cacheWrite)}）`,
+        );
+      }
       if (column.id === "costShare") setTip(cell, `费用占比 ${formatPercent(item.costShare)}`);
       if (column.id === "avgCostPerCall") setTip(cell, `平均单次成本 ${formatCostPerCall(item.avgCostPerCall, state.currency)} · 调用 ${formatNumber(item.calls)} 次`);
       row.append(cell);
@@ -639,7 +701,10 @@ function renderHeat(data) {
       const td = node("td", `cell h${level}`, cell.totalTokens > 0 ? compactTokens(cell.totalTokens) : "·");
       const column = columns[index];
       const span = column.kind === "week" ? `${column.start} 至 ${column.end}` : column.key;
-      setTip(td, `${row.name} · ${span}：${formatNumber(cell.calls)} 次调用 · ${formatNumber(cell.totalTokens)} Token · ${formatCost(cell.cost, state.currency)}`);
+      setTip(
+        td,
+        `${row.name} · ${span}：${formatNumber(cell.calls)} 次调用 · ${formatNumber(cell.totalTokens)} Token（含缓存 ${formatNumber(cell.totalTokensWithCache ?? 0)}） · ${formatCost(cell.cost, state.currency)}`,
+      );
       tr.append(td);
     });
     body.append(tr);
@@ -727,14 +792,21 @@ function renderEmpty() {
   byId("kpi-grid").hidden = false;
   clear(byId("active-chips"));
   byId("index-status").textContent = "本地增量索引：当前区间无记录";
+  const anonymousOnly = !state.includeAnonymous && Number(state.data?.kpis?.anonymousCalls || 0) > 0;
   statePanel(
     "所选时间区间暂无 Key 用量记录",
-    "当前日期筛选没有命中任何有效日志，切回全部有效日志可查看完整区间。",
+    anonymousOnly
+      ? "当前区间仅有无 Key 请求，已按「仅带 Key」过滤；切回全部有效日志并包含无 Key 请求可查看。"
+      : "当前日期筛选没有命中任何有效日志，切回全部有效日志可查看完整区间。",
     "切回全部有效日志",
     () => {
       state.preset = "all";
       state.from = "";
       state.to = "";
+      if (anonymousOnly) {
+        state.includeAnonymous = true;
+        syncAnonymousUi();
+      }
       syncPresetUi();
       refresh();
     },
@@ -816,6 +888,28 @@ function bindCurrency() {
   }
 }
 
+function bindAnonymous() {
+  for (const button of qsa("#anon-switch button")) {
+    button.addEventListener("click", () => {
+      const next = button.dataset.anon === "show";
+      if (state.includeAnonymous === next) {
+        syncAnonymousUi();
+        return;
+      }
+      state.includeAnonymous = next;
+      syncAnonymousUi();
+      refresh();
+    });
+  }
+  const select = byId("opt-anon");
+  select.addEventListener("change", () => {
+    for (const button of qsa("#anon-switch button")) {
+      const selected = button.dataset.anon === select.value;
+      button.setAttribute("aria-pressed", selected ? "true" : "false");
+    }
+  });
+}
+
 function bindMetrics() {
   for (const button of qsa("#rank-metrics button")) {
     button.addEventListener("click", () => {
@@ -869,8 +963,8 @@ function bindModelSorting() {
 }
 
 function fillDrawer(options) {
-  byId("opt-fx").value = Number.isFinite(options.usdCny) ? String(options.usdCny) : "7.3";
-  byId("opt-anon").value = options.includeAnonymous ? "show" : "hide";
+  byId("opt-fx").value = Number.isFinite(options.usdCny) && options.usdCny >= 0 ? String(options.usdCny) : "0";
+  byId("opt-anon").value = options.includeAnonymous === false ? "hide" : "show";
   byId("opt-zero").value = (options.pricing?.zeroCostProviders || []).join("\n");
   byId("opt-mult").value = JSON.stringify(options.pricing?.providerMultipliers || {}, null, 2);
   byId("opt-rates").value = JSON.stringify(options.pricing?.customRates || {}, null, 2);
@@ -927,7 +1021,9 @@ async function saveOptions() {
   status.dataset.kind = "";
   try {
     const usdCny = Number(byId("opt-fx").value);
-    if (!Number.isFinite(usdCny) || usdCny <= 0) throw new Error("汇率需要是正数");
+    if (!Number.isFinite(usdCny) || usdCny < 0) {
+      throw new Error("汇率需要是非负数值（0 表示跟随 Magpie 实时汇率）");
+    }
     const zeroCostProviders = byId("opt-zero").value.split(/[\n,]+/).map((item) => item.trim()).filter(Boolean);
     const providerMultipliers = validateMultipliers(parseObject(byId("opt-mult").value, "通道倍率"));
     const customRates = validateRates(parseObject(byId("opt-rates").value, "自定义费率"));
@@ -938,14 +1034,22 @@ async function saveOptions() {
       includeAnonymous,
       pricing: { source: "magpie-catalog", zeroCostProviders, providerMultipliers, customRates },
     };
-    await request("api/options", { method: "POST", body: JSON.stringify(patch) });
+    const response = await request("api/options", { method: "POST", body: JSON.stringify(patch) });
+    let saved = patch;
+    try {
+      saved = await response.json();
+    } catch {
+      saved = patch;
+    }
     try {
       await window.magpie?.options?.set?.(patch);
     } catch {
       // the bridge may be absent when the page is opened directly
     }
-    state.usdCny = usdCny;
-    state.includeAnonymous = includeAnonymous;
+    state.usdCny = Number.isFinite(saved.usdCny) ? saved.usdCny : usdCny;
+    state.includeAnonymous = typeof saved.includeAnonymous === "boolean" ? saved.includeAnonymous : includeAnonymous;
+    syncAnonymousUi();
+    syncFxHint();
     status.textContent = "已保存";
     status.dataset.kind = "ok";
     refresh({ silent: true });
@@ -1041,6 +1145,7 @@ function init() {
   bindPresets();
   bindDates();
   bindCurrency();
+  bindAnonymous();
   bindMetrics();
   bindSorting();
   bindModelMetrics();
@@ -1050,6 +1155,8 @@ function init() {
   bindTooltip();
   bindBridge();
   syncCurrencyUi();
+  syncAnonymousUi();
+  syncFxHint();
   syncPresetUi();
   refresh();
 }

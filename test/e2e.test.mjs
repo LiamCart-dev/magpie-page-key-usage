@@ -158,6 +158,202 @@ function allZeroTokenRecords() {
   return { today, keys, records };
 }
 
+function issue22Records() {
+  const today = localDay();
+  const keys = [{ id: "k1", name: "Alpha" }];
+  const records = [
+    sampleRecord({
+      t: `${today}T12:10:00Z`,
+      callerKeyId: "",
+      callerKeyName: "",
+      session: "",
+      in: 1000,
+      out: 200,
+      cache_read: 20000,
+      cache_write: 500,
+      cache_write_1h: 0,
+    }),
+    sampleRecord({
+      t: `${today}T12:11:00Z`,
+      callerKeyId: "k1",
+      callerKeyName: "Alpha",
+      session: "s-k1",
+      in: 300,
+      out: 100,
+      cache_read: 400,
+      cache_write: 0,
+      cache_write_1h: 0,
+    }),
+  ];
+  return { today, keys, records };
+}
+
+function auditInPage() {
+  function parseColor(text) {
+    if (!text) return null;
+    const value = String(text).trim().toLowerCase();
+    if (value === "transparent") return { r: 0, g: 0, b: 0, a: 0 };
+    if (value.startsWith("#")) {
+      let hex = value.slice(1);
+      if (hex.length === 3) hex = hex.split("").map((part) => part + part).join("");
+      if (hex.length === 6) {
+        return {
+          r: parseInt(hex.slice(0, 2), 16),
+          g: parseInt(hex.slice(2, 4), 16),
+          b: parseInt(hex.slice(4, 6), 16),
+          a: 1,
+        };
+      }
+    }
+    let match = value.match(/^rgba?\(([^)]+)\)$/);
+    if (match) {
+      const parts = match[1].split(/[\s,/]+/).filter(Boolean).map(Number);
+      if (parts.length >= 3 && parts.every((part) => Number.isFinite(part))) {
+        return { r: parts[0], g: parts[1], b: parts[2], a: parts.length > 3 ? parts[3] : 1 };
+      }
+    }
+    match = value.match(/^color\(srgb\s+([^/)]+)(?:\s*\/\s*([^)]+))?\)$/);
+    if (match) {
+      const parts = match[1].trim().split(/\s+/).map(Number);
+      const alpha = match[2] === undefined ? 1 : Number(match[2]);
+      if (parts.length === 3 && parts.every((part) => Number.isFinite(part)) && Number.isFinite(alpha)) {
+        return { r: parts[0] * 255, g: parts[1] * 255, b: parts[2] * 255, a: alpha };
+      }
+    }
+    return null;
+  }
+
+  function over(bottom, top) {
+    const alpha = top.a + bottom.a * (1 - top.a);
+    if (alpha <= 0) return { r: 0, g: 0, b: 0, a: 0 };
+    return {
+      r: (top.r * top.a + bottom.r * bottom.a * (1 - top.a)) / alpha,
+      g: (top.g * top.a + bottom.g * bottom.a * (1 - top.a)) / alpha,
+      b: (top.b * top.a + bottom.b * bottom.a * (1 - top.a)) / alpha,
+      a: alpha,
+    };
+  }
+
+  function linear(channel) {
+    const value = Math.max(0, Math.min(255, channel)) / 255;
+    return value <= 0.04045 ? value / 12.92 : Math.pow((value + 0.055) / 1.055, 2.4);
+  }
+
+  function luminance(color) {
+    return 0.2126 * linear(color.r) + 0.7152 * linear(color.g) + 0.0722 * linear(color.b);
+  }
+
+  function contrastRatio(left, right) {
+    const a = luminance(left);
+    const b = luminance(right);
+    return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+  }
+
+  function isVisible(element) {
+    if (element.closest("[hidden]")) return false;
+    if (typeof element.checkVisibility === "function") {
+      return element.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true });
+    }
+    const style = getComputedStyle(element);
+    if (style.display === "none" || style.visibility === "hidden" || style.opacity === "0") return false;
+    return element.getClientRects().length > 0;
+  }
+
+  function describe(element) {
+    let label = element.tagName.toLowerCase();
+    if (element.id) label += "#" + element.id;
+    if (element.classList.length) label += "." + Array.from(element.classList).join(".");
+    const text = (element.textContent || "").replace(/\s+/g, " ").trim().slice(0, 36);
+    return text ? label + " [" + text + "]" : label;
+  }
+
+  function backgroundAt(element) {
+    const chain = [];
+    for (let node = element; node && node.nodeType === 1; node = node.parentElement) chain.push(node);
+    chain.reverse();
+    let color = { r: 255, g: 255, b: 255, a: 1 };
+    for (const node of chain) {
+      const parsed = parseColor(getComputedStyle(node).backgroundColor);
+      if (parsed && parsed.a > 0) color = over(color, parsed);
+    }
+    return color;
+  }
+
+  const violations = [];
+  let checked = 0;
+  for (const element of document.querySelectorAll("body *")) {
+    if (!isVisible(element)) continue;
+    if (element.disabled || element.closest("button:disabled, input:disabled, select:disabled, textarea:disabled")) continue;
+    if (element.getAttribute("aria-hidden") === "true") continue;
+    let hasText = false;
+    for (const child of element.childNodes) {
+      if (child.nodeType === 3 && child.nodeValue.trim()) {
+        hasText = true;
+        break;
+      }
+    }
+    if (!hasText) continue;
+    const style = getComputedStyle(element);
+    const foreground = parseColor(style.color);
+    if (!foreground) continue;
+    const background = backgroundAt(element);
+    const effective = over(background, foreground);
+    const ratio = contrastRatio(effective, background);
+    const size = parseFloat(style.fontSize) || 12;
+    const weight = Number(style.fontWeight) || 400;
+    const large = size >= 24 || (size >= 18.66 && weight >= 700);
+    const required = large ? 3 : 4.5;
+    checked += 1;
+    if (ratio + 0.005 < required) {
+      violations.push({
+        element: describe(element),
+        ratio: Number(ratio.toFixed(2)),
+        required,
+        foreground: style.color,
+        background: "rgb(" + Math.round(background.r) + ", " + Math.round(background.g) + ", " + Math.round(background.b) + ")",
+      });
+    }
+  }
+
+  const viewportWidth = document.documentElement.clientWidth;
+  const scrollWidth = Math.max(document.documentElement.scrollWidth, document.body ? document.body.scrollWidth : 0);
+  const overflow = [];
+  if (scrollWidth > viewportWidth) {
+    overflow.push({ element: "document", left: 0, right: scrollWidth });
+  }
+  for (const element of document.querySelectorAll("body *")) {
+    if (element.closest(".table-wrap")) continue;
+    if (!isVisible(element)) continue;
+    const rect = element.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) continue;
+    if (rect.left < -0.5 || rect.right > viewportWidth + 0.5) {
+      overflow.push({
+        element: describe(element),
+        left: Math.round(rect.left),
+        right: Math.round(rect.right),
+      });
+    }
+  }
+
+  return {
+    viewportWidth,
+    scrollWidth,
+    checked,
+    overflow,
+    violations,
+    theme: document.documentElement.dataset.theme,
+  };
+}
+
+async function auditPage(page) {
+  return page.evaluate(`(${auditInPage.toString()})()`);
+}
+
+function pngDimensions(data) {
+  expect(data.subarray(0, 8)).toEqual(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+  return { width: data.readUInt32BE(16), height: data.readUInt32BE(20) };
+}
+
 async function startFixture(custom = null) {
   const { today, keys, records } = custom || sampleRecords();
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "key-usage-e2e-"));
@@ -172,10 +368,10 @@ async function startFixture(custom = null) {
   return { root, configDir, cacheDir, downloadDir, service, today, keys };
 }
 
-function bridgeScript(service, port) {
+function bridgeScript(service, port, dark = false) {
   const serviceValue = service === "web" ? "_magpie/service/" : "";
   return `(() => {
-  const theme = { dark: false, lang: "zh", tokens: {}, wall: false };
+  const theme = { dark: ${dark ? "true" : "false"}, lang: "zh", tokens: {}, wall: false };
   window.magpie = {
     theme,
     context: {},
@@ -205,7 +401,7 @@ function send(res, status, body, headers = {}) {
   res.end(body);
 }
 
-async function startFakeMagpie({ servicePort, mode }) {
+async function startFakeMagpie({ servicePort, mode, dark = false }) {
   const state = { failApi: false };
   const root = `/_magpie/plugin/${TOKEN_PREFIX}`;
   const serviceRoot = `${root}/_magpie/service`;
@@ -219,7 +415,7 @@ async function startFakeMagpie({ servicePort, mode }) {
     }
 
     if (url.pathname === `${root}/_magpie/bridge.js`) {
-      send(res, 200, bridgeScript(mode, servicePort), {
+      send(res, 200, bridgeScript(mode, servicePort, dark), {
         "Content-Type": "text/javascript; charset=utf-8",
         "Cache-Control": "no-cache",
       });
@@ -371,6 +567,16 @@ class CdpPage {
       `(() => { const element = document.querySelector(${JSON.stringify(selector)}); if (!element) return false; element.click(); return true; })()`,
     );
     if (!clicked) throw new Error(`no element for ${selector}`);
+  }
+
+  async screenshot(filePath) {
+    const { data } = await this.send("Page.captureScreenshot", {
+      format: "png",
+      fromSurface: true,
+      captureBeyondViewport: false,
+    });
+    await fs.mkdir(path.dirname(filePath), { recursive: true });
+    await fs.writeFile(filePath, Buffer.from(data, "base64"));
   }
 
   async close() {
@@ -728,6 +934,309 @@ e2eTest("1440x900 desktop flow: render, filter, rank, select, pricing and CSV", 
   }
 }, 120000);
 
+e2eTest("issue-22: anonymous default, zero FX persistence, in+out KPI and light/dark audit screenshots", async () => {
+  const magpieRoot = await fs.mkdtemp(path.join(os.tmpdir(), "key-usage-e2e-magpie-"));
+  await fs.writeFile(
+    path.join(magpieRoot, "fxrate.json"),
+    JSON.stringify({ rate: 6.71205, at: "2026-12-22T09:51:23+08:00" }),
+  );
+  const previousMagpieCache = process.env.MAGPIE_CACHE_DIR;
+  process.env.MAGPIE_CACHE_DIR = magpieRoot;
+  let fixture;
+  try {
+    fixture = await startFixture(issue22Records());
+  } finally {
+    if (previousMagpieCache === undefined) delete process.env.MAGPIE_CACHE_DIR;
+    else process.env.MAGPIE_CACHE_DIR = previousMagpieCache;
+  }
+  const host = await startFakeMagpie({ servicePort: fixture.service.port, mode: "desktop" });
+  let darkHost = null;
+  const page = await browser.newPage();
+  const failures = [];
+  const usageRequests = [];
+  const off = browser.onEvent((method, params, sessionId) => {
+    if (sessionId !== page.sessionId) return;
+    if (method === "Network.requestWillBeSent" && params.request?.url?.includes("/api/usage")) {
+      usageRequests.push(params.request.url);
+    }
+    if (method === "Network.responseReceived" && params.response.status >= 400) {
+      failures.push(`${params.response.status} ${params.response.url}`);
+    }
+    if (method === "Network.loadingFailed") failures.push(`failed ${params.errorText}`);
+    if (method === "Runtime.exceptionThrown") {
+      failures.push(`exception ${params.exceptionDetails?.exception?.description || params.exceptionDetails?.text}`);
+    }
+  });
+  try {
+    await page.viewport(1440, 900);
+    await page.goto(host.pageUrl);
+    await page.waitFor("document.body?.dataset.state === 'ready'", { timeout: 20000, label: "issue-22 dashboard ready" });
+    expect(await page.evaluate("document.documentElement.dataset.theme")).toBe("light");
+
+    const initial = await page.evaluate(`(() => ({
+      anonButtons: [...document.querySelectorAll("#anon-switch button")].map((button) => ({
+        anon: button.dataset.anon,
+        pressed: button.getAttribute("aria-pressed"),
+        text: button.textContent,
+      })),
+      kpis: [...document.querySelectorAll("#kpi-grid .kpi")].map((card) => ({
+        label: card.querySelector(".kpi-label")?.textContent || "",
+        value: card.querySelector(".kpi-value")?.textContent || "",
+        sub: card.querySelector(".kpi-sub")?.textContent || "",
+      })),
+      rows: [...document.querySelectorAll("#detail-body tr")].map((row) => ({
+        name: row.querySelector(".key-name")?.textContent || "",
+        calls: row.children[1]?.textContent || "",
+        input: row.children[2]?.textContent || "",
+        output: row.children[3]?.textContent || "",
+        total: row.children[7]?.textContent || "",
+        totalTip: row.children[7]?.dataset.tip || "",
+      })),
+      modelRows: [...document.querySelectorAll("#model-detail-body tr")].map((row) => ({
+        name: row.querySelector(".key-name")?.textContent || "",
+        total: row.children[5]?.textContent || "",
+      })),
+    }))()`);
+    expect(initial.anonButtons).toEqual([
+      { anon: "show", pressed: "true", text: "含无 Key" },
+      { anon: "hide", pressed: "false", text: "仅带 Key" },
+    ]);
+    expect(initial.kpis[1].label).toBe("区间总 Token");
+    expect(initial.kpis[1].value).toBe("1,600");
+    expect(initial.kpis[1].sub).toBe("输入 1,300 · 输出 300 · 含缓存总计 2.25 万");
+    expect(initial.rows).toEqual([
+      {
+        name: "(无 Key)",
+        calls: "1",
+        input: "1,000",
+        output: "200",
+        total: "1,200",
+        totalTip: "总 Token 1,200（含缓存总计 21,700）",
+      },
+      {
+        name: "Alpha",
+        calls: "1",
+        input: "300",
+        output: "100",
+        total: "400",
+        totalTip: "总 Token 400（含缓存总计 800）",
+      },
+    ]);
+    expect(initial.modelRows).toEqual([{ name: "claude-sonnet-4-5", total: "1,600" }]);
+
+    await page.click("#btn-pricing");
+    await page.waitFor(
+      "document.querySelector('#pricing-drawer').hidden === false && document.querySelector('#opt-fx').value !== '' && document.querySelector('#opt-anon').value !== ''",
+      { label: "pricing drawer loaded" },
+    );
+    const drawerInitial = await page.evaluate(`(() => ({
+      fx: document.querySelector("#opt-fx").value,
+      min: document.querySelector("#opt-fx").getAttribute("min"),
+      anon: document.querySelector("#opt-anon").value,
+      hint: document.querySelector("#opt-fx-hint").textContent,
+    }))()`);
+    expect(drawerInitial).toEqual({
+      fx: "0",
+      min: "0",
+      anon: "show",
+      hint: "当前生效汇率 6.71205（跟随 Magpie 实时汇率）",
+    });
+
+    await page.click('#anon-switch button[data-anon="hide"]');
+    await page.waitFor(
+      "document.body.dataset.state === 'ready' && ![...document.querySelectorAll('#detail-body .key-name')].some((element) => element.textContent === '(无 Key)') && document.querySelector('#opt-anon').value === 'hide'",
+      { label: "hide anonymous requests" },
+    );
+    const hiddenAnonymous = await page.evaluate(`(() => ({
+      anonButtons: [...document.querySelectorAll("#anon-switch button")].map((button) => button.getAttribute("aria-pressed")),
+      drawerAnon: document.querySelector("#opt-anon").value,
+      names: [...document.querySelectorAll("#detail-body .key-name")].map((element) => element.textContent),
+      totalValue: document.querySelector("#kpi-grid .kpi:nth-child(2) .kpi-value")?.textContent || "",
+      totalSub: document.querySelector("#kpi-grid .kpi:nth-child(2) .kpi-sub")?.textContent || "",
+    }))()`);
+    expect(hiddenAnonymous).toEqual({
+      anonButtons: ["false", "true"],
+      drawerAnon: "hide",
+      names: ["Alpha"],
+      totalValue: "400",
+      totalSub: "输入 300 · 输出 100 · 含缓存总计 800",
+    });
+
+    await page.click('#anon-switch button[data-anon="show"]');
+    await page.waitFor(
+      "document.body.dataset.state === 'ready' && [...document.querySelectorAll('#detail-body .key-name')].some((element) => element.textContent === '(无 Key)') && document.querySelector('#opt-anon').value === 'show'",
+      { label: "show anonymous requests again" },
+    );
+    expect(await page.evaluate("document.querySelector('#kpi-grid .kpi:nth-child(2) .kpi-value').textContent")).toBe("1,600");
+    expect(await page.evaluate("document.querySelector('#kpi-grid .kpi:nth-child(2) .kpi-sub').textContent")).toBe(
+      "输入 1,300 · 输出 300 · 含缓存总计 2.25 万",
+    );
+
+    await page.evaluate(`(() => {
+      const drawerAnon = document.querySelector("#opt-anon");
+      drawerAnon.value = "hide";
+      drawerAnon.dispatchEvent(new Event("change", { bubbles: true }));
+    })()`);
+    expect(
+      await page.evaluate("[...document.querySelectorAll('#anon-switch button')].map((button) => button.getAttribute('aria-pressed'))"),
+    ).toEqual(["false", "true"]);
+    await page.click('#anon-switch button[data-anon="show"]');
+    expect(await page.evaluate("document.querySelector('#opt-anon').value")).toBe("show");
+    expect(
+      await page.evaluate("[...document.querySelectorAll('#anon-switch button')].map((button) => button.getAttribute('aria-pressed'))"),
+    ).toEqual(["true", "false"]);
+
+    await page.evaluate(`(() => {
+      const fx = document.querySelector("#opt-fx");
+      fx.value = "7.5";
+      fx.dispatchEvent(new Event("input", { bubbles: true }));
+    })()`);
+    await page.click("#btn-save-options");
+    await page.waitFor(
+      "document.querySelector('#pricing-status').textContent === '已保存' && document.querySelector('#opt-fx-hint').textContent.includes('7.5')",
+      { label: "saved explicit fx 7.5" },
+    );
+    let persisted = await fetch(`http://127.0.0.1:${fixture.service.port}/api/options`, {
+      headers: { "X-Magpie-Plugin-Token": fixture.service.token },
+    }).then((response) => response.json());
+    expect(persisted.usdCny).toBe(7.5);
+    expect(persisted.includeAnonymous).toBe(true);
+
+    await page.evaluate(`(() => {
+      const fx = document.querySelector("#opt-fx");
+      fx.value = "0";
+      fx.dispatchEvent(new Event("input", { bubbles: true }));
+    })()`);
+    await page.click("#btn-save-options");
+    await page.waitFor(
+      "document.querySelector('#pricing-status').textContent === '已保存' && document.querySelector('#opt-fx-hint').textContent.includes('6.71205') && document.querySelector('#opt-fx-hint').textContent.includes('跟随 Magpie 实时汇率')",
+      { label: "saved zero fx following fxrate.json" },
+    );
+    persisted = await fetch(`http://127.0.0.1:${fixture.service.port}/api/options`, {
+      headers: { "X-Magpie-Plugin-Token": fixture.service.token },
+    }).then((response) => response.json());
+    expect(persisted.usdCny).toBe(0);
+    expect(persisted.includeAnonymous).toBe(true);
+    const storedOptions = JSON.parse(await fs.readFile(path.join(fixture.cacheDir, "options.json"), "utf8"));
+    expect(storedOptions.usdCny).toBe(0);
+    const apiUsage = await fetch(`http://127.0.0.1:${fixture.service.port}/api/usage`, {
+      headers: { "X-Magpie-Plugin-Token": fixture.service.token },
+    }).then((response) => response.json());
+    expect(apiUsage.options).toEqual({
+      currency: "cny",
+      usdCny: 0,
+      effectiveUsdCny: 6.71205,
+      usdCnySource: "magpie-fxrate",
+      includeAnonymous: true,
+    });
+    expect(apiUsage.kpis.totalTokens).toBe(1600);
+    expect(apiUsage.kpis.totalTokensWithCache).toBe(22500);
+
+    await page.click("#btn-pricing");
+    expect(await page.evaluate("document.querySelector('#pricing-drawer').hidden")).toBe(true);
+    const requestMark = usageRequests.length;
+
+    await page.click('#range-presets button[data-preset="today"]');
+    await page.waitFor(
+      "document.body.dataset.state === 'ready' && document.querySelector('#range-presets button[data-preset=\"today\"]').getAttribute('aria-pressed') === 'true'",
+      { label: "preset switch after zero fx" },
+    );
+    await page.evaluate("document.querySelector('#rank-bars .bar-row').click()");
+    await page.waitFor("document.querySelector('.chip') !== null", { label: "key filter after zero fx" });
+    await page.click(".chip-remove");
+    await page.waitFor("document.querySelector('.chip') === null", { label: "cleared key filter after zero fx" });
+    await page.click('#anon-switch button[data-anon="hide"]');
+    await page.waitFor(
+      "document.body.dataset.state === 'ready' && [...document.querySelectorAll('#detail-body .key-name')].map((element) => element.textContent).join(',') === 'Alpha'",
+      { label: "anonymous filter after zero fx" },
+    );
+    await page.click('#anon-switch button[data-anon="show"]');
+    await page.waitFor(
+      "document.body.dataset.state === 'ready' && document.querySelectorAll('#detail-body tr').length === 2",
+      { label: "anonymous restored after zero fx" },
+    );
+    await page.click('#currency-switch button[data-currency="usd"]');
+    await page.waitFor(
+      "document.body.dataset.state === 'ready' && document.querySelector('#currency-switch button[data-currency=\"usd\"]').getAttribute('aria-pressed') === 'true'",
+      { label: "currency usd after zero fx" },
+    );
+    await page.click('#currency-switch button[data-currency="cny"]');
+    await page.waitFor(
+      "document.body.dataset.state === 'ready' && document.querySelector('#currency-switch button[data-currency=\"cny\"]').getAttribute('aria-pressed') === 'true'",
+      { label: "currency cny after zero fx" },
+    );
+
+    const switchedRequests = usageRequests.slice(requestMark).map((raw) => new URL(raw));
+    expect(switchedRequests.length).toBeGreaterThanOrEqual(5);
+    expect(switchedRequests.every((url) => url.searchParams.get("usdCny") === "0")).toBe(true);
+    expect(switchedRequests.some((url) => url.searchParams.get("usdCny") === "7.3")).toBe(false);
+    expect(switchedRequests.some((url) => url.searchParams.get("includeAnonymous") === "0")).toBe(true);
+    expect(switchedRequests.some((url) => url.searchParams.get("includeAnonymous") === "1")).toBe(true);
+    expect(switchedRequests.some((url) => url.searchParams.get("currency") === "usd")).toBe(true);
+
+    await page.click("#btn-pricing");
+    await page.waitFor(
+      "document.querySelector('#pricing-drawer').hidden === false && document.querySelector('#opt-fx').value === '0'",
+      { label: "drawer fx stays zero after filters" },
+    );
+    expect(await page.evaluate("document.querySelector('#opt-fx-hint').textContent")).toBe(
+      "当前生效汇率 6.71205（跟随 Magpie 实时汇率）",
+    );
+    await page.click("#btn-pricing");
+    await page.click('#range-presets button[data-preset="all"]');
+    await page.waitFor(
+      "document.body.dataset.state === 'ready' && document.querySelector('#range-presets button[data-preset=\"all\"]').getAttribute('aria-pressed') === 'true' && document.querySelectorAll('#detail-body tr').length === 2",
+      { label: "all logs restored for screenshots" },
+    );
+
+    const settle = "new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))";
+    await page.evaluate(settle);
+    const lightAudit = await auditPage(page);
+    expect(lightAudit.theme).toBe("light");
+    expect(lightAudit.checked).toBeGreaterThan(20);
+    expect(lightAudit.scrollWidth).toBeLessThanOrEqual(lightAudit.viewportWidth);
+    expect(lightAudit.overflow).toEqual([]);
+    expect(lightAudit.violations).toEqual([]);
+
+    const shotsDir = path.join(os.tmpdir(), "key-usage-e2e-screenshots");
+    const lightPath = path.join(shotsDir, "issue-22-light-1440x900.png");
+    await page.screenshot(lightPath);
+    const lightImage = await fs.readFile(lightPath);
+    expect(pngDimensions(lightImage)).toEqual({ width: 1440, height: 900 });
+
+    darkHost = await startFakeMagpie({ servicePort: fixture.service.port, mode: "desktop", dark: true });
+    await page.goto(darkHost.pageUrl);
+    await page.waitFor("document.body?.dataset.state === 'ready'", { timeout: 20000, label: "dark dashboard ready" });
+    expect(await page.evaluate("document.documentElement.dataset.theme")).toBe("dark");
+    expect(await page.evaluate("document.querySelector('#kpi-grid .kpi:nth-child(2) .kpi-value').textContent")).toBe("1,600");
+    expect(await page.evaluate("document.querySelector('#kpi-grid .kpi:nth-child(2) .kpi-sub').textContent")).toBe(
+      "输入 1,300 · 输出 300 · 含缓存总计 2.25 万",
+    );
+    await page.evaluate(settle);
+    const darkAudit = await auditPage(page);
+    expect(darkAudit.theme).toBe("dark");
+    expect(darkAudit.checked).toBeGreaterThan(20);
+    expect(darkAudit.scrollWidth).toBeLessThanOrEqual(darkAudit.viewportWidth);
+    expect(darkAudit.overflow).toEqual([]);
+    expect(darkAudit.violations).toEqual([]);
+
+    const darkPath = path.join(shotsDir, "issue-22-dark-1440x900.png");
+    await page.screenshot(darkPath);
+    const darkImage = await fs.readFile(darkPath);
+    expect(pngDimensions(darkImage)).toEqual({ width: 1440, height: 900 });
+    expect(lightImage.equals(darkImage)).toBe(false);
+    expect(failures).toEqual([]);
+  } finally {
+    off();
+    await page.close();
+    if (darkHost) await darkHost.close();
+    await host.close();
+    await fixture.service.close();
+    await fs.rm(fixture.root, { recursive: true, force: true }).catch(() => {});
+    await fs.rm(magpieRoot, { recursive: true, force: true }).catch(() => {});
+  }
+}, 120000);
+
 e2eTest("800x900 proxy flow: responsive layout, empty state and disconnect recovery", async () => {
   const fixture = await startFixture();
   const host = await startFakeMagpie({ servicePort: fixture.service.port, mode: "web" });
@@ -926,10 +1435,12 @@ e2eTest("zero-token-model-filter: zero-token models are hidden while free token 
     }).then((response) => response.json());
     expect(usage.models).toHaveLength(3);
     const apiByModel = Object.fromEntries(usage.models.map((model) => [model.model, model]));
-    expect(apiByModel["broken-model"]).toMatchObject({ calls: 3, errors: 3, totalTokens: 0, cost: 0 });
-    expect(apiByModel["gpt-free"].totalTokens).toBe(800);
+    expect(apiByModel["broken-model"]).toMatchObject({ calls: 3, errors: 3, totalTokens: 0, totalTokensWithCache: 0, cost: 0 });
+    expect(apiByModel["gpt-free"].totalTokens).toBe(400);
+    expect(apiByModel["gpt-free"].totalTokensWithCache).toBe(800);
     expect(apiByModel["gpt-free"].cost).toBe(0);
-    expect(apiByModel["claude-sonnet-4-5"].totalTokens).toBe(2400);
+    expect(apiByModel["claude-sonnet-4-5"].totalTokens).toBe(1600);
+    expect(apiByModel["claude-sonnet-4-5"].totalTokensWithCache).toBe(2400);
     expect(apiByModel["claude-sonnet-4-5"].cost).toBeGreaterThan(0);
     expect(usage.keyModels.k1.map((model) => model.model)).toEqual(["broken-model", "gpt-free"]);
 
@@ -964,7 +1475,7 @@ e2eTest("zero-token-model-filter: zero-token models are hidden while free token 
     expect(snapshot.footCells[12]).toBe("0");
     expect(snapshot.modelSub).toContain("区间内全部 2 个模型");
     expect(snapshot.freeCost).toBe("¥0.00");
-    expect(snapshot.freeTokens).toBe("800");
+    expect(snapshot.freeTokens).toBe("400");
     expect(snapshot.freeCalls).toBe("1");
     expect(snapshot.kpiText).toContain("调用 6 次 · 错误 3 次");
     expect(snapshot.detailRows).toEqual([

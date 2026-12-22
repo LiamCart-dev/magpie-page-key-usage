@@ -4,10 +4,11 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { startServer } from "../lib/server.mjs";
+import { createCatalogLoader } from "../lib/catalog-rates.mjs";
 
 const running = [];
 
-async function startFixture({ records = [], callerKeys = null, options = {} } = {}) {
+async function startFixture({ records = [], callerKeys = null, options = {}, catalog } = {}) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "key-usage-server-"));
   const configDir = path.join(root, "config");
   const cacheDir = path.join(root, "cache");
@@ -24,6 +25,7 @@ async function startFixture({ records = [], callerKeys = null, options = {} } = 
     options,
     input: { directory: configDir },
     cacheDir,
+    catalog,
   });
   running.push(service);
   return { service, configDir, cacheDir };
@@ -226,7 +228,7 @@ test("options can be read, validated and persisted through the API", async () =>
   const defaultOptions = JSON.parse(defaults.text);
   expect(defaultOptions.currency).toBe("cny");
   expect(defaultOptions.usdCny).toBe(0);
-  expect(defaultOptions.includeAnonymous).toBe(false);
+  expect(defaultOptions.includeAnonymous).toBe(true);
   expect(defaultOptions.pricing.source).toBe("magpie-catalog");
 
   const updated = await request(service, `/api/options?token=${encodeURIComponent(service.token)}`, {
@@ -251,4 +253,58 @@ test("options can be read, validated and persisted through the API", async () =>
   });
   expect(invalid.status).toBe(400);
   expect(typeof JSON.parse(invalid.text).error).toBe("string");
+});
+
+test("usage reports effective FX when usdCny is 0 and accepts saving 0 to follow fxrate.json", async () => {
+  const magpieRoot = await fs.mkdtemp(path.join(os.tmpdir(), "key-usage-server-magpie-"));
+  await fs.writeFile(
+    path.join(magpieRoot, "models.json"),
+    JSON.stringify({ deepseek: { models: { "fx-model": { cost: { input: 1, output: 0, cache_read: 0, cache_write: 0 } } } } }),
+  );
+  await fs.writeFile(path.join(magpieRoot, "fxrate.json"), JSON.stringify({ rate: 6.688, at: "2026-12-22T09:51:23+08:00" }));
+  const catalog = createCatalogLoader({
+    magpieCacheDir: magpieRoot,
+    opencodeCacheDir: path.join(magpieRoot, "opencode"),
+  });
+  const { service } = await startFixture({
+    records: [sampleRecord({ provider: "deepseek", model: "fx-model", in: 1000000, out: 0, cache_read: 0, cache_write: 0, cache_write_1h: 0 })],
+    catalog,
+  });
+  const token = encodeURIComponent(service.token);
+  const usage = async (query = "") =>
+    JSON.parse((await request(service, `/api/usage?from=2025-02-01&to=2025-02-02&tz=UTC${query}&token=${token}`)).text);
+
+  const automatic = await usage();
+  expect(automatic.options).toEqual({
+    currency: "cny",
+    usdCny: 0,
+    effectiveUsdCny: 6.688,
+    usdCnySource: "magpie-fxrate",
+    includeAnonymous: true,
+  });
+  expect(automatic.kpis.cost).toBeCloseTo(6.688, 10);
+
+  const saved = await request(service, `/api/options?token=${token}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ usdCny: 0 }),
+  });
+  expect(saved.status).toBe(200);
+  expect(JSON.parse(saved.text).usdCny).toBe(0);
+  const afterSave = await usage("&currency=cny&usdCny=0&includeAnonymous=1");
+  expect(afterSave.options.usdCny).toBe(0);
+  expect(afterSave.options.effectiveUsdCny).toBe(6.688);
+  expect(afterSave.options.usdCnySource).toBe("magpie-fxrate");
+
+  const negative = await request(service, `/api/options?token=${token}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ usdCny: -1 }),
+  });
+  expect(negative.status).toBe(400);
+
+  const explicit = await usage("&currency=cny&usdCny=7.2");
+  expect(explicit.options.effectiveUsdCny).toBe(7.2);
+  expect(explicit.options.usdCnySource).toBe("option");
+  expect(explicit.kpis.cost).toBeCloseTo(7.2, 10);
 });

@@ -91,7 +91,10 @@ test("token arithmetic splits cache writes and excludes cache_unknown from hit r
     }),
   ]);
 
-  expect(result.kpis.totalTokens).toBe(3020);
+  expect(result.kpis.totalTokens).toBe(1120);
+  expect(result.kpis.totalTokensWithCache).toBe(3020);
+  expect(result.keys[0].totalTokens).toBe(1120);
+  expect(result.keys[0].totalTokensWithCache).toBe(3020);
   expect(result.kpis.cacheWrite).toBe(1000);
   expect(result.kpis.cacheWrite5m).toBe(600);
   expect(result.kpis.cacheWrite1h).toBe(400);
@@ -229,10 +232,17 @@ test("includeAnonymous controls whether keyless calls are counted", async () => 
   expect(excluded.result.kpis.calls).toBe(1);
   expect(excluded.result.keys.map((key) => key.keyName)).toEqual(["Key A"]);
 
+  expect(excluded.result.kpis.anonymousCalls).toBe(1);
+
   const included = await runQuery(records, { includeAnonymous: true });
   expect(included.result.kpis.calls).toBe(2);
   const anonymous = included.result.keys.find((key) => key.keyName === "(无 Key)");
   expect(anonymous.input).toBe(100);
+
+  const byDefault = await runQuery(records, {});
+  expect(byDefault.options.includeAnonymous).toBe(true);
+  expect(byDefault.result.kpis.calls).toBe(2);
+  expect(byDefault.result.keys.find((key) => key.keyName === "(无 Key)").input).toBe(100);
 });
 
 test("caller-keys.json names resolve keys whose records have no callerKeyName", async () => {
@@ -343,15 +353,30 @@ test("usdCny 0 follows fxrate.json, falls back to 7.3 and yields to an explicit 
   const withFx = await magpieCache({ models, fx: { rate: 6.688, at: "2026-12-11T12:04:15.012895+08:00" } });
   const automatic = await runQuery(records, { currency: "cny" }, { catalog: withFx });
   expect(automatic.options.usdCny).toBe(0);
+  expect(automatic.result.options.usdCny).toBe(0);
+  expect(automatic.result.options.effectiveUsdCny).toBe(6.688);
+  expect(automatic.result.options.usdCnySource).toBe("magpie-fxrate");
   expect(automatic.result.kpis.cost).toBeCloseTo(6.688, 10);
   expect(automatic.result.kpis.unpricedCalls).toBe(0);
 
   const withoutFx = await magpieCache({ models });
   const fallback = await runQuery(records, { currency: "cny" }, { catalog: withoutFx });
+  expect(fallback.result.options.usdCny).toBe(0);
+  expect(fallback.result.options.effectiveUsdCny).toBe(7.3);
+  expect(fallback.result.options.usdCnySource).toBe("fallback");
   expect(fallback.result.kpis.cost).toBeCloseTo(7.3, 10);
 
   const explicit = await runQuery(records, { currency: "cny", usdCny: 7.5 }, { catalog: withFx });
+  expect(explicit.result.options.effectiveUsdCny).toBe(7.5);
+  expect(explicit.result.options.usdCnySource).toBe("option");
   expect(explicit.result.kpis.cost).toBeCloseTo(7.5, 10);
+  expect(explicit.result.options).toEqual({
+    currency: "cny",
+    usdCny: 7.5,
+    effectiveUsdCny: 7.5,
+    usdCnySource: "option",
+    includeAnonymous: true,
+  });
 });
 
 test("model comparison reports costShare and avgCostPerCall globally and per key", async () => {
