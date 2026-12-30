@@ -183,3 +183,19 @@ test("startUiServer rejects a port held by a foreign service and closes its temp
   expect(error.message).toContain(String(port));
   expect(error.message).toContain("not by");
 });
+
+test("startup does not write runtime port or create options.json", async () => {
+  const { configDir, cacheDir } = await fixture();
+  const service = await startUiServer({ port: 0, input: { directory: configDir }, cacheDir });
+  try {
+    const response = await fetch(`http://127.0.0.1:${service.port}/api/options`, {
+      headers: { "X-Magpie-Plugin-Token": service.token },
+    });
+    expect(response.status).toBe(200);
+    const options = await response.json();
+    expect(options.port).toBe(3496);
+    await expect(fs.access(path.join(cacheDir, "options.json"))).rejects.toThrow();
+  } finally {
+    await service.close();
+  }
+});
