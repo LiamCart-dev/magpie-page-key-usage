@@ -35,36 +35,35 @@ Magpie 宿主加载 `index.mjs` 并调用 `server(input, options)`，服务监�
 | 归档调用记录 | `<配置目录>/usage-archive/*.jsonl.gz`，按文件名升序流式读取并与活跃记录合并 |
 | Key 名称 | `<配置目录>/caller-keys.json`，数组元素 `{ id, name }` |
 | 索引缓存 | `MAGPIE_KEY_USAGE_CACHE_DIR` → `~/.cache/magpie/key-usage/` |
-| 计费设置 | `<缓存目录>/options.json`，由 `POST /api/options` 写入 |
-| Magpie 缓存目录 | `MAGPIE_CACHE_DIR` → `~/.cache/magpie`，只读解析目录价表与汇率 |
-| 目录价表 | `<Magpie 缓存目录>/models/*.json`、`models.json`、`labs.json`，以及 `~/.cache/opencode/models.json` |
+| 计费设置 | `<缓存目录>/options.json`（带 `version`），由旧版迁移或 `POST /api/options` 写入 |
+| Magpie 缓存目录 | `MAGPIE_CACHE_DIR` → `~/.cache/magpie`，只读解析目录价表、峰值时段与汇率 |
+| 目录价表 | `<Magpie 缓存目录>/providers-state.json`、`models/*.json`、`models.json`、`v2.json`、`labs.json`、`<配置目录>/settings.json` 的 `modelPrices`，以及 `~/.cache/opencode/models.json` |
 | 默认汇率 | `<Magpie 缓存目录>/fxrate.json`，结构 `{ rate, at }` |
 
 `usage.jsonl` 与 `caller-keys.json` 只读，服务不写入配置目录。目录价表文件同样只读；任一文件缺失或 JSON 损坏时跳过该文件，继续使用其余来源与内置价表。
 
 ### 目录价表加载
 
-价表按以下来源构建内存索引，`tier` 越小优先级越高；同一层内同名模型按官方供应商、`openrouter`、其余供应商的顺序决胜：
+计费时按 Magpie 相同顺序解析价格：
 
-1. `<Magpie 缓存目录>/models/*.json`（`tier = 0`）：每文件一个供应商的在线模型缓存，条目 `{ models: [{ ID, Provider, Price }] }`，仅接受 `Price` 非空且非全零的条目；文件名为缺省供应商。
-2. `<Magpie 缓存目录>/models.json`（`tier = 1`）：`{ [providerId]: { models: { [modelId]: { cost } } } }`。
-3. `<Magpie 缓存目录>/labs.json`（`tier = 2`）：`{ "lab/model": { id, cost? } }`。
-4. `~/.cache/opencode/models.json`（`tier = 3`）：结构与 `models.json` 相同。
-5. 插件内置 `lib/catalog-rates.mjs` 静态快照，作为目录均未命中时的兜底。
+1. `<配置目录>/settings.json` 的 `modelPrices`：先匹配 `provider/model`，再匹配 `*/model` 与裸模型名。
+2. 供应商目录：`providers-state.json` 中该供应商的模型 `list`（含 `tiers`、`peak` 与 `peakHours`）、`models/*.json` 的 `Price`、`models.json` 的供应商条目、`v2.json` 的供应商条目。
+3. Maker 目录：由 `labs.json` 与 `models.json`/`v2.json` 的 `canonical_model_id`/`canonical_id` 定位官方 maker 供应商后查询；`labs.json` 条目自带 `cost` 时也作为兜底。
+4. 插件内置 `lib/catalog-rates.mjs` 静态快照。
 
-索引同时维护按供应商的精确表与全局规范化表：计费时先以 `row.provider` 精确匹配 `servedModel`、再匹配 `model`，未命中才按全局规范化模型名查找，避免其他供应商的高价条目覆盖当前通道的精确报价。`rank = tier * 10 + providerPriority(provider)`，其中官方供应商列表为 `deepseek`、`anthropic`、`openai`、`google`、`zhipuai`、`moonshotai`、`minimax`、`alibaba`、`dashscope`、`xai`、`volcengine`、`byteplus`、`tencent-tokenhub`、`mistral`、`cohere`，`openrouter` 次之。
+同一供应商内先精确匹配模型 ID，再按规范化模型名匹配；`servedModel` 在 `model` 未命中后回退。模型名规范化依次执行：转小写；去除最后一个 `provider/` 前缀；空白、`.`、`_` 转 `-` 并合并连续 `-`；剥离发布后缀 `-ga-\d{6,8}`、`-preview`、`-fast`、`-\d{4,8}`；匹配时额外尝试剥离 `-minimal`/`-low`/`-medium`/`-high`/`-xhigh` 与 `sn-` 前缀。因此 `deepseek-v4.1-flash`、`deepseek-v4-1-flash-261017`、`deepseek/deepseek-v4.1-flash`、`DeepSeek V4.1 Flash 1017` 与 `sn-deepseek-v4-1-flash-1017` 可归一到同一价目。
+
+`providers-state.json` 模型条目可带长上下文阶梯 `tiers: [{ above, input, output, cache_read, cache_write, cache_write_1h }]`（`models.json` 使用 `cost.tiers[].tier.size` 或 `context_over_200k`）；请求 prompt（`input + cache_read + cache_write`）严格大于 `above` 时，整条请求按该阶梯单价计费。`tier_served`/`tier_sent` 归并为计费档位：`served` 为空或 `auto` 时取 `sent`，`default`/`standard`/`auto` 视为标准档；`priority` 按 2 倍计价，`fast` 在目录未提供单独阶梯价时保持标准价。`providers-state.json` 中带 `peak` 的模型在 UTC 工作日 `peakHours.hours` 区间内按 2 倍计价；该峰值窗口只属于该供应商，maker 回退价格不继承。
 
 每个文件记录 `mtimeMs` 与 `size`，文件变化后下一次查询自动重建索引；单次请求内复用已解析的索引，不重复解析数 MB JSON。
 
-模型名规范化依次执行：转小写；去除最后一个 `provider/` 前缀；空白转 `-` 并把 `.` 视作 `-`、合并连续 `-`；剥离发布后缀 `-ga-\d{6,8}`、`-preview`、`-fast`、`-\d{4,8}`；按最长前缀族匹配（`key-` 或 `key:`）。因此 `deepseek-v4.1-flash`、`deepseek-v4-1-flash-261017`、`deepseek/deepseek-v4.1-flash` 与 `DeepSeek V4.1 Flash 1017` 指向同一条目。
-
 ### 增量索引
 
-索引文件 `usage-index.json` 当前为 `version: 2`，结构包含活跃日志与归档日志两部分：
+索引文件 `usage-index.json` 当前为 `version: 3`，结构包含活跃日志与归档日志两部分：
 
 ```ts
 type CacheMeta = {
-  version: 2;
+  version: 3;
   sourcePath: string;
   inode: number;
   fileSize: number;
@@ -81,7 +80,7 @@ type ArchiveEntry = {
 };
 
 type UsageIndexCache = {
-  version: 2;
+  version: 3;
   meta: CacheMeta;
   archives: Record<string, ArchiveEntry>;
   skippedLines: number;
@@ -91,9 +90,9 @@ type UsageIndexCache = {
 
 - 归档：扫描 `usage-archive/*.jsonl.gz` 并按文件名升序流式解压；每个文件按 `inode/size/mtimeMs` 缓存解析分桶，未变化时直接复用，目录缺失或单个文件损坏时跳过该文件，不影响其余归档与活跃日志。`bucketsInRange` 会合并归档与活跃分桶，活跃日志轮转后历史归档仍保留。
 - 活跃日志：首次查询全量解析；后续只读取 `byteOffset` 之后的新字节。文件 `inode` 变化或当前 `fileSize < byteOffset` 时重建活跃分桶，不重置归档分桶。未换行结尾的残行不消费，待下次扫描读取完整行。
-- 版本迁移：旧版 `usage-index.json`（`version: 1`）在首次查询时自动忽略并重建为 `version: 2`，无需手工清理缓存。
-- 记录过滤：`source ∈ {probe, mcp, search}`、`kind ∈ {model_list, provider_test, mcp}`、`rejected === true`、`handed_on === true` 或 `status === 499` 的非模型辅助事件在入库时忽略，不计入 `calls` 与 `errors`。其余记录中仅 `status !== 0` 且不在 `200..299` 的终端错误计入 `errors`。非法 JSON、非对象或 `t` 无效的行跳过并累计 `skippedLines`。
-- 分桶：解析结果按 15 分钟对齐的 UTC 时间桶保存，查询时按请求的 IANA 时区归并为自然日；15 分钟对齐覆盖现代时区的全部 15 分钟整数倍偏移，日界与桶界一致。
+- 版本迁移：旧版 `usage-index.json`（`version < 3`）在首次查询时自动忽略并重建为 `version: 3`，无需手工清理缓存。
+- 记录过滤：`source ∈ {probe, mcp, search}`、`kind ∈ {model_list, provider_test, mcp}`、`rejected === true` 或空 `provider` 且 `status >= 400` 的记录在入库时忽略。`handed_on === true` 的记录不计入 `calls` 与 `errors`，但其 Token 计入分项与总计；`status === 499` 保留为调用，其中 `err_type === "agent_canceled"` 或 `err === "the agent canceled the request"` 视为取消不计错误，其余 499（如 magpie 自身停止等待）计错误。错误条件为 `(status >= 400 || err !== "") && !canceled`，包括 `status = 200` 但带 `err` 的失败调用。非法 JSON、非对象或 `t` 无效的行跳过并累计 `skippedLines`。
+- 分桶：解析结果按 15 分钟对齐的 UTC 时间桶保存，查询时按请求的 IANA 时区归并为自然日；15 分钟对齐覆盖现代时区的全部 15 分钟整数倍偏移，日界与桶界一致。分桶行按 `tier` 拆分，并保存仅含计费相关字段的逐记录明细 `records: [input, output, cacheRead, cacheWrite, cacheWrite1h, flags]`，使长上下文阶梯、峰值时段、`priority` 档位与 `unpricedCalls` 能按单条调用精确计算。
 
 ## 服务安全
 
@@ -200,11 +199,11 @@ Token 定义：
 1. `pricing.zeroCostProviders` 命中供应商：费用 `0`，Token 照常计入。
 2. `pricing.customRates` 命中：先按 `provider/model`、`provider/servedModel` 与原始键精确匹配，再按规范化模型名匹配 `model` / `servedModel`。
 3. 规范化模型名以 `-free` 或 `:free` 结尾：费用 `0`，未定价调用 `0`。
-4. Magpie 本地目录价表：先按 `row.provider` 精确匹配 `servedModel` / `model`，再按全局规范化模型名匹配 `servedModel` / `model`；同一模型跨来源时按上文 `tier` 与供应商顺序选价。
+4. Magpie 本地目录价表：按上文目录价表加载顺序解析；命中价目后按 prompt 选择长上下文阶梯、按计费档位（`priority` 2 倍）与供应商峰值时段（2 倍）调整单价。
 5. 插件内置 `lib/catalog-rates.mjs` 静态快照。
 6. 命中价目后乘以 `pricing.providerMultipliers[provider]`，默认 `1.0`。
 
-模型未命中价表时费用为 `0`，并按调用数累计 `unpricedCalls`，不产生 `NaN`。价目统一为 USD/1M Token，`currency = "cny"` 时乘以有效汇率（`currency = "usd"` 时乘 `1`）。
+模型未命中价表时费用为 `0`，并对每条可计费记录累计 `unpricedCalls`：`input + output > 0`，或 `operation ∈ {generate_content, transcriptions, translations, speech}` 且 `0 < status < 400` 的媒体调用；仅有缓存读写的记录不计未定价，不产生 `NaN`。价目统一为 USD/1M Token，`currency = "cny"` 时乘以有效汇率（`currency = "usd"` 时乘 `1`）。
 
 汇率解析：
 
@@ -212,7 +211,7 @@ Token 定义：
 - `usdCny === 0` 或未配置：读取 `<Magpie 缓存目录>/fxrate.json` 的正数 `rate`，来源 `magpie-fxrate`。
 - `fxrate.json` 缺失、无法解析或 `rate` 非正数：回退 `7.3`，来源 `fallback`。
 
-`/api/usage` 在 `options.effectiveUsdCny` 与 `options.usdCnySource` 返回生效结果。历史 `options.json` 中已写入的正数汇率继续生效；在抽屉或 `POST /api/options` 保存 `usdCny: 0` 即恢复跟随 Magpie 汇率。
+`/api/usage` 在 `options.effectiveUsdCny` 与 `options.usdCnySource` 返回生效结果。`options.json` 带 `version: 2`：无版本号旧文件首次加载时幂等迁移为 `includeAnonymous: true`、`usdCny: 0`，并完整保留 `zeroCostProviders`、`providerMultipliers` 与 `customRates`；带新版本号的文件视为用户显式保存，后续启动不覆盖其 `includeAnonymous` 与 `usdCny` 选择。服务启动不再把运行时端口回写到 `options.json`，运行时监听端口与持久化配置解耦。
 
 ## 规则诊断
 

@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { startServer } from "../lib/server.mjs";
 import { createCatalogLoader } from "../lib/catalog-rates.mjs";
+import { OPTIONS_VERSION } from "../lib/config.mjs";
 
 const running = [];
 
@@ -307,4 +308,90 @@ test("usage reports effective FX when usdCny is 0 and accepts saving 0 to follow
   expect(explicit.options.effectiveUsdCny).toBe(7.2);
   expect(explicit.options.usdCnySource).toBe("option");
   expect(explicit.kpis.cost).toBeCloseTo(7.2, 10);
+});
+
+
+async function startWithStoredOptions(stored) {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "key-usage-options-"));
+  const configDir = path.join(root, "config");
+  const cacheDir = path.join(root, "cache");
+  await fs.mkdir(configDir, { recursive: true });
+  await fs.mkdir(cacheDir, { recursive: true });
+  await fs.writeFile(path.join(configDir, "usage.jsonl"), "");
+  if (stored !== undefined) {
+    await fs.writeFile(path.join(cacheDir, "options.json"), JSON.stringify(stored, null, 2));
+  }
+  const catalog = createCatalogLoader({
+    magpieCacheDir: path.join(root, "magpie-cache"),
+    configDir,
+    opencodeCacheDir: path.join(root, "opencode"),
+  });
+  const service = await startServer({
+    port: 0,
+    options: {},
+    input: { directory: configDir },
+    cacheDir,
+    catalog,
+  });
+  running.push(service);
+  return { service, cacheDir };
+}
+
+test("legacy unversioned options migrate once and preserve custom pricing", async () => {
+  const legacy = {
+    port: 3496,
+    currency: "cny",
+    usdCny: 7.3,
+    includeAnonymous: false,
+    pricing: {
+      source: "magpie-catalog",
+      zeroCostProviders: ["freechan"],
+      providerMultipliers: { relay: 2 },
+      customRates: {
+        "my-model": {
+          inputPer1M: 1,
+          outputPer1M: 2,
+          cacheReadPer1M: 0.1,
+          cacheWrite5mPer1M: 1,
+          cacheWrite1hPer1M: 2,
+        },
+      },
+    },
+  };
+  const { service, cacheDir } = await startWithStoredOptions(legacy);
+  const response = await request(service, "/api/options", { token: service.token });
+  expect(response.status).toBe(200);
+  const migrated = JSON.parse(response.text);
+  expect(migrated.version).toBe(OPTIONS_VERSION);
+  expect(migrated.usdCny).toBe(0);
+  expect(migrated.includeAnonymous).toBe(true);
+  expect(migrated.pricing).toEqual(legacy.pricing);
+  const stored = JSON.parse(await fs.readFile(path.join(cacheDir, "options.json"), "utf8"));
+  expect(stored).toEqual(migrated);
+});
+
+test("versioned options stay explicit across restarts", async () => {
+  const explicit = {
+    version: OPTIONS_VERSION,
+    port: 3496,
+    currency: "usd",
+    usdCny: 7.3,
+    includeAnonymous: false,
+    pricing: {
+      source: "magpie-catalog",
+      zeroCostProviders: [],
+      providerMultipliers: {},
+      customRates: {},
+    },
+  };
+  const { service, cacheDir } = await startWithStoredOptions(explicit);
+  const response = await request(service, "/api/options", { token: service.token });
+  const options = JSON.parse(response.text);
+  expect(options.version).toBe(OPTIONS_VERSION);
+  expect(options.currency).toBe("usd");
+  expect(options.usdCny).toBe(7.3);
+  expect(options.includeAnonymous).toBe(false);
+  expect(options.port).toBe(3496);
+  const stored = JSON.parse(await fs.readFile(path.join(cacheDir, "options.json"), "utf8"));
+  expect(stored).toEqual(explicit);
 });

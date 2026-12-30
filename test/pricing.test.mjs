@@ -56,7 +56,11 @@ async function cacheDir(files = {}) {
 }
 
 function loaderFor(root) {
-  return createCatalogLoader({ magpieCacheDir: root, opencodeCacheDir: path.join(root, "opencode-home") });
+  return createCatalogLoader({
+    magpieCacheDir: root,
+    configDir: path.join(root, "config"),
+    opencodeCacheDir: path.join(root, "opencode-home"),
+  });
 }
 
 test("model names normalize across provider prefixes, separators, dates and release suffixes", () => {
@@ -332,4 +336,241 @@ test("provider exact index and servedModel take precedence over other providers'
   expect(pricer.price(row({ provider: "224", model: "deepseek-v4.1-flash-1214", input: 1e6 })).cost).toBeCloseTo(0.15, 10);
   expect(pricer.price(row({ provider: "alibaba", model: "deepseek-v4.1-flash-1214", input: 1e6 })).cost).toBeCloseTo(0.3, 10);
   expect(pricer.price(row({ provider: "unknown", model: "auto/deepseek-v4.1-flash", servedModel: "deepseek-v4.1-flash-1214", input: 1e6 })).cost).toBeCloseTo(0.15, 10);
+});
+
+
+test("providers-state listings price models with long-context tiers, 1-hour cache writes and weekday peak hours", async () => {
+  const root = await cacheDir({
+    "providers-state.json": {
+      providers: {
+        providers: [
+          {
+            id: "opencode-go",
+            models: [
+              {
+                id: "deepseek-v4.1-flash",
+                list: { input: 0.15, output: 0.6, cache_read: 0.003, cache_write: 0, peak: "weekdays" },
+                peakHours: { hours: [[1, 4], [6, 10]] },
+              },
+              {
+                id: "claude-haiku-5-5",
+                list: {
+                  input: 0.1,
+                  output: 0.5,
+                  cache_read: 0.01,
+                  cache_write: 0.125,
+                  cache_write_1h: 0.2,
+                  tiers: [
+                    {
+                      above: 100000,
+                      input: 0.5,
+                      output: 2.5,
+                      cache_read: 0.05,
+                      cache_write: 0.625,
+                      cache_write_1h: 1,
+                    },
+                  ],
+                },
+                peakHours: null,
+              },
+            ],
+          },
+        ],
+      },
+    },
+  });
+  const pricer = createPricer(options(), loaderFor(root));
+  const peak = Date.parse("2026-12-28T02:00:00Z");
+  const offPeak = Date.parse("2026-12-28T05:00:00Z");
+  const weekend = Date.parse("2026-12-26T02:00:00Z");
+  const deepseek = row({ provider: "opencode-go", model: "deepseek-v4.1-flash", input: 1e6 });
+  expect(pricer.price(deepseek, peak).cost).toBeCloseTo(0.3, 10);
+  expect(pricer.price(deepseek, offPeak).cost).toBeCloseTo(0.15, 10);
+  expect(pricer.price(deepseek, weekend).cost).toBeCloseTo(0.15, 10);
+
+  const small = row({ provider: "opencode-go", model: "claude-haiku-5-5", input: 100000 });
+  expect(pricer.price(small).cost).toBeCloseTo(0.01, 10);
+  const large = row({ provider: "opencode-go", model: "claude-haiku-5-5", input: 100001 });
+  expect(pricer.price(large).cost).toBeCloseTo(0.0500005, 10);
+  const cacheWrite = row({
+    provider: "opencode-go",
+    model: "claude-haiku-5-5",
+    cacheWrite: 1e6,
+    cacheWrite1h: 1e6,
+  });
+  expect(pricer.price(cacheWrite).cost).toBeCloseTo(1, 10);
+});
+
+test("models.dev tiers and context_over_200k charge the whole request at the crossed rate", async () => {
+  const root = await cacheDir({
+    "models.json": {
+      openai: {
+        models: {
+          "gpt-6.1-sol": {
+            cost: {
+              input: 2,
+              output: 10,
+              cache_read: 0.1,
+              cache_write: 2.5,
+              tiers: [{ input: 4, output: 15, cache_read: 0.2, cache_write: 5, tier: { type: "context", size: 272000 } }],
+            },
+          },
+          "grok-4.6": {
+            cost: {
+              input: 2,
+              output: 6,
+              cache_read: 0.5,
+              context_over_200k: { input: 4, output: 12, cache_read: 1 },
+            },
+          },
+        },
+      },
+    },
+  });
+  const pricer = createPricer(options(), loaderFor(root));
+  const under = row({ provider: "codex", model: "gpt-6.1-sol", input: 272000 });
+  expect(pricer.price(under).cost).toBeCloseTo(272000 * 2 / 1e6, 10);
+  const over = row({ provider: "codex", model: "gpt-6.1-sol", input: 272000, cacheRead: 1 });
+  expect(pricer.price(over).cost).toBeCloseTo((272000 * 4 + 1 * 0.2) / 1e6, 10);
+  const grok = row({ provider: "grok", model: "grok-4.6", input: 100000, cacheRead: 100001 });
+  expect(pricer.price(grok).cost).toBeCloseTo((100000 * 4 + 100001 * 1) / 1e6, 10);
+});
+
+test("v2 catalog, user model prices and maker canonical matching resolve special providers", async () => {
+  const root = await cacheDir({
+    "v2.json": {
+      typesafe: {
+        models: {
+          "jev-latest": {
+            canonical_id: "typesafe/jev-latest",
+            cost: { text: { input: { price: 0.042 }, output: { price: 0 } } },
+          },
+        },
+      },
+    },
+    "labs.json": {
+      "deepseek/deepseek-v4.1-flash": { id: "deepseek/deepseek-v4.1-flash" },
+    },
+    "models.json": {
+      deepseek: {
+        models: {
+          "deepseek-v4-flash": {
+            canonical_model_id: "deepseek/deepseek-v4.1-flash-1214",
+            cost: { input: 0.15, output: 0.6, cache_read: 0.003 },
+          },
+        },
+      },
+    },
+    "config/settings.json": {
+      modelPrices: {
+        "moma/deepseek-v4.1-flash-1017": {
+          input: 0.1192,
+          output: 0.4768,
+          cache_read: 0.002384,
+          cache_write: 0.1192,
+        },
+      },
+    },
+  });
+  const pricer = createPricer(options(), loaderFor(root));
+  const typesafe = row({ provider: "typesafe", model: "jev-latest", servedModel: "jev-1.14.0", input: 1e6 });
+  expect(pricer.price(typesafe)).toEqual({ cost: 0.042, unpricedCalls: 0 });
+  const moma = row({ provider: "moma", model: "deepseek-v4.1-flash-1017", input: 1e6 });
+  expect(pricer.price(moma).cost).toBeCloseTo(0.1192, 10);
+  const raccoon = row({
+    provider: "raccoon",
+    model: "sn-deepseek-v4-1-flash-1017",
+    servedModel: "sn-deepseek-v4-1-flash-1017",
+    input: 1e6,
+  });
+  expect(pricer.price(raccoon)).toEqual({ cost: 0.15, unpricedCalls: 0 });
+});
+
+test("maker prices do not inherit the maker provider's peak window", async () => {
+  const root = await cacheDir({
+    "providers-state.json": {
+      providers: {
+        providers: [
+          {
+            id: "deepseek",
+            models: [
+              {
+                id: "deepseek-flash",
+                list: { input: 0.15, output: 0.6, cache_read: 0.003, cache_write: 0, peak: "deepseek" },
+                peakHours: { hours: [[1, 4], [6, 10]] },
+              },
+            ],
+          },
+        ],
+      },
+    },
+    "labs.json": { "deepseek/deepseek-flash": { id: "deepseek/deepseek-flash" } },
+  });
+  const pricer = createPricer(options(), loaderFor(root));
+  const peak = Date.parse("2026-12-28T02:00:00Z");
+  const direct = row({ provider: "deepseek", model: "deepseek-flash", input: 1e6 });
+  expect(pricer.price(direct, peak).cost).toBeCloseTo(0.3, 10);
+  const relay = row({ provider: "linkai-direct-claude", model: "deepseek-flash", input: 1e6 });
+  expect(pricer.price(relay, peak).cost).toBeCloseTo(0.15, 10);
+});
+
+test("priority service tier doubles the call and per-record detail counts unpriced media calls", async () => {
+  const root = await cacheDir({
+    "models.json": {
+      openai: { models: { "gpt-6.1-sol": { cost: { input: 2, output: 10, cache_read: 0.1, cache_write: 2.5 } } } },
+    },
+  });
+  const pricer = createPricer(options(), loaderFor(root));
+  const priority = row({ provider: "codex", model: "gpt-6.1-sol", tier: "priority", input: 1000, output: 0 });
+  expect(pricer.price(priority).cost).toBeCloseTo(0.004, 10);
+  const fast = row({ provider: "codex", model: "gpt-6.1-sol", tier: "fast", input: 1000, output: 0 });
+  expect(pricer.price(fast).cost).toBeCloseTo(0.002, 10);
+  const media = row({
+    provider: "grok",
+    model: "grok-imagine-image-quality",
+    calls: 0,
+    records: [[0, 0, 0, 0, 0, 1]],
+  });
+  expect(pricer.price(media)).toEqual({ cost: 0, unpricedCalls: 1 });
+  const unknown = row({
+    provider: "qoder-cn",
+    model: "hmodel",
+    calls: 0,
+    records: [
+      [100, 10, 0, 0, 0, 0],
+      [0, 0, 5, 0, 0, 0],
+    ],
+  });
+  expect(pricer.price(unknown)).toEqual({ cost: 0, unpricedCalls: 1 });
+});
+
+test("corrupt catalog files and malformed entries degrade gracefully without NaN", async () => {
+  const root = await cacheDir({
+    "providers-state.json": "{ broken json",
+    "v2.json": "not json",
+    "config/settings.json": JSON.stringify({
+      modelPrices: {
+        "bad/model": { input: -1, output: "x" },
+        "moma/good-model": { input: 1, output: 2, cache_read: 0.1, cache_write: 1 },
+      },
+    }),
+    "models.json": {
+      broken: { models: { "bad-model": { cost: { input: "nope", output: 2 } } } },
+      relay: { models: { "model-a": { cost: { input: 0.5, output: 1.5, cache_read: 0.05 } } } },
+    },
+  });
+  const pricer = createPricer(options(), loaderFor(root));
+  const relay = row({ provider: "relay", model: "model-a", input: 1e6 });
+  const relayPrice = pricer.price(relay);
+  expect(relayPrice.cost).toBeCloseTo(0.5, 10);
+  expect(relayPrice.unpricedCalls).toBe(0);
+  const good = row({ provider: "moma", model: "good-model", input: 1e6 });
+  expect(pricer.price(good)).toEqual({ cost: 1, unpricedCalls: 0 });
+  const bad = row({ provider: "moma", model: "bad-model", calls: 2, input: 10 });
+  expect(pricer.price(bad)).toEqual({ cost: 0, unpricedCalls: 2 });
+  const brokenProvider = row({ provider: "broken", model: "bad-model", calls: 1, input: 10 });
+  expect(pricer.price(brokenProvider)).toEqual({ cost: 0, unpricedCalls: 1 });
+  const missingV2 = row({ provider: "typesafe", model: "jev-latest", calls: 1, input: 10 });
+  expect(pricer.price(missingV2)).toEqual({ cost: 0, unpricedCalls: 1 });
+  expect(Number.isNaN(relayPrice.cost)).toBe(false);
 });
