@@ -543,3 +543,34 @@ test("priority service tier doubles the call and per-record detail counts unpric
   });
   expect(pricer.price(unknown)).toEqual({ cost: 0, unpricedCalls: 1 });
 });
+
+test("corrupt catalog files and malformed entries degrade gracefully without NaN", async () => {
+  const root = await cacheDir({
+    "providers-state.json": "{ broken json",
+    "v2.json": "not json",
+    "config/settings.json": JSON.stringify({
+      modelPrices: {
+        "bad/model": { input: -1, output: "x" },
+        "moma/good-model": { input: 1, output: 2, cache_read: 0.1, cache_write: 1 },
+      },
+    }),
+    "models.json": {
+      broken: { models: { "bad-model": { cost: { input: "nope", output: 2 } } } },
+      relay: { models: { "model-a": { cost: { input: 0.5, output: 1.5, cache_read: 0.05 } } } },
+    },
+  });
+  const pricer = createPricer(options(), loaderFor(root));
+  const relay = row({ provider: "relay", model: "model-a", input: 1e6 });
+  const relayPrice = pricer.price(relay);
+  expect(relayPrice.cost).toBeCloseTo(0.5, 10);
+  expect(relayPrice.unpricedCalls).toBe(0);
+  const good = row({ provider: "moma", model: "good-model", input: 1e6 });
+  expect(pricer.price(good)).toEqual({ cost: 1, unpricedCalls: 0 });
+  const bad = row({ provider: "moma", model: "bad-model", calls: 2, input: 10 });
+  expect(pricer.price(bad)).toEqual({ cost: 0, unpricedCalls: 2 });
+  const brokenProvider = row({ provider: "broken", model: "bad-model", calls: 1, input: 10 });
+  expect(pricer.price(brokenProvider)).toEqual({ cost: 0, unpricedCalls: 1 });
+  const missingV2 = row({ provider: "typesafe", model: "jev-latest", calls: 1, input: 10 });
+  expect(pricer.price(missingV2)).toEqual({ cost: 0, unpricedCalls: 1 });
+  expect(Number.isNaN(relayPrice.cost)).toBe(false);
+});
